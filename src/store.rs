@@ -2701,6 +2701,15 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
     let mut dst = MessageStore::open(dst_db_path)?;
     let mut report = ImportReport::default();
 
+    // Native layout must be handled before unrelated top-level caches.
+    if src.is_dir() && src.join("Database").join("_production").is_dir() {
+        scan_and_import_zalo_data_dir(src, &mut dst, &mut report)?;
+        if report.threads_imported == 0 && report.messages_imported == 0 {
+            anyhow::bail!("P0: no readable non-empty ZaloPC conversations");
+        }
+        return Ok(report);
+    }
+
     let mut files_to_import = Vec::new();
     if src.is_dir() {
         for candidate in [
@@ -2860,10 +2869,6 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         }
     }
 
-    if src.is_dir() {
-        let _ = scan_and_import_zalo_data_dir(src, &mut dst, &mut report);
-    }
-
     Ok(report)
 }
 
@@ -2919,9 +2924,16 @@ fn scan_and_import_zalo_data_dir(
         }
     }
 
+    if message_dirs.is_empty() {
+        anyhow::bail!("P0: no native Core/Message directory found");
+    }
     for msg_dir in message_dirs {
-        if let Ok(entries) = std::fs::read_dir(msg_dir) {
-            for entry in entries.flatten() {
+        {
+            let entries = std::fs::read_dir(msg_dir)
+                .map_err(|_| anyhow::anyhow!("P0: cannot list native message directory"))?;
+            for entry in entries {
+                let entry = entry
+                    .map_err(|_| anyhow::anyhow!("P0: cannot read native directory entry"))?;
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("db") {
                     let stem = p
@@ -2946,7 +2958,7 @@ fn scan_and_import_zalo_data_dir(
                                                 thread_id.starts_with('g'),
                                             )
                                         });
-                                    let _ = import_message_table(
+                                    let outcome = import_message_table(
                                         &conn,
                                         dst,
                                         &thread_id,
@@ -2955,10 +2967,25 @@ fn scan_and_import_zalo_data_dir(
                                         &cipher_key,
                                         report,
                                     );
+                                    drop(conn);
+                                    let _ = std::fs::remove_file(&tmp_p);
+                                    outcome.map_err(|_| {
+                                        anyhow::anyhow!("P0: native message schema/query/write failed")
+                                    })?;
+                                } else {
+                                    let _ = std::fs::remove_file(&tmp_p);
+                                    anyhow::bail!("P0: cannot open temporary native database");
                                 }
                                 let _ = std::fs::remove_file(&tmp_p);
+                            } else {
+                                let _ = std::fs::remove_file(&tmp_p);
+                                anyhow::bail!("P0: cannot write temporary native database");
                             }
+                        } else {
+                            anyhow::bail!("P0: native database format incompatible or unreadable");
                         }
+                    } else {
+                        anyhow::bail!("P0: cannot read native message database");
                     }
                 }
             }
@@ -3039,13 +3066,10 @@ fn import_message_table(
     cipher_key: &str,
     report: &mut ImportReport,
 ) -> Result<()> {
-    let mut stmt = match src_conn.prepare(
+    let mut stmt = src_conn.prepare(
         "SELECT msgId, cliMsgId, fromUid, toUid, dName, msgType, sendDttm, message, quote
          FROM message ORDER BY CAST(sendDttm AS INTEGER) ASC",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Ok(()),
-    };
+    )?;
 
     let mut msgs = Vec::new();
     let rows = stmt.query_map([], |row| {
@@ -3062,7 +3086,8 @@ fn import_message_table(
         ))
     })?;
 
-    for r in rows.flatten() {
+    for r in rows {
+        let r = r?;
         let (msg_id, cli_msg_id, from_uid, _to_uid, dname, mtype, send_dttm, raw_msg, quote_str) =
             r;
         let ts: i64 = send_dttm.parse().unwrap_or(0);
@@ -3116,24 +3141,34 @@ fn import_message_table(
     }
 
     let last_ts = msgs.iter().map(|m| m.ts).max().unwrap_or(0);
-    dst.upsert_thread(&StoredThread {
-        thread_id: thread_id.to_string(),
-        name: thread_name.to_string(),
-        is_group,
-        last_ts,
-        vanish_duration_sec: 0,
-        vanish_started_at_sec: 0,
-        last_read_msg_id: String::new(),
-    })?;
-
     dst.conn.execute_batch("BEGIN")?;
-    let mut added = 0;
-    for m in &msgs {
-        if dst.upsert_message(m)? {
-            added += 1;
+    let result = (|| -> Result<usize> {
+        dst.upsert_thread(&StoredThread {
+            thread_id: thread_id.to_string(),
+            name: thread_name.to_string(),
+            is_group,
+            last_ts,
+            vanish_duration_sec: 0,
+            vanish_started_at_sec: 0,
+            last_read_msg_id: String::new(),
+        })?;
+
+        let mut added = 0;
+        for m in &msgs {
+            if dst.upsert_message(m)? {
+                added += 1;
+            }
         }
-    }
-    dst.conn.execute_batch("COMMIT")?;
+        dst.conn.execute_batch("COMMIT")?;
+        Ok(added)
+    })();
+    let added = match result {
+        Ok(added) => added,
+        Err(err) => {
+            let _ = dst.conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    };
 
     report.threads_imported += 1;
     report.messages_imported += added;
@@ -3590,4 +3625,32 @@ fn import_official_zalo_pc_db(
         cipher_key,
         report,
     )
+}
+
+#[cfg(test)]
+mod p0_import_regression {
+    use super::*;
+
+    #[test]
+    fn p0_native_empty_layout_is_not_success() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("ctdozlite-p0-test-{}-{}", std::process::id(), nonce));
+        let src = root.join("source");
+        std::fs::create_dir_all(src.join("Database").join("_production").join("synthetic").join("Core").join("Message")).unwrap();
+        let dst = root.join("test.db");
+        let result = import_history_from_path(&src, dst.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        let err = result.expect_err("empty native source cannot be reported as successful");
+        assert!(err.to_string().contains("P0:"), "native route should give diagnostic");
+    }
+
+    #[test]
+    fn p0_native_missing_message_table_is_error() {
+        let source = Connection::open_in_memory().unwrap();
+        let mut dst = MessageStore::open(":memory:").unwrap();
+        let mut report = ImportReport::default();
+        assert!(import_message_table(&source, &mut dst, "synthetic", "synthetic", false, "", &mut report).is_err());
+        assert_eq!(report.messages_imported, 0);
+    }
 }
