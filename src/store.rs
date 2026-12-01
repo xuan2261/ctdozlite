@@ -2939,6 +2939,102 @@ fn open_native_snapshot(
     Ok(NativeReadSnapshot { conn, encrypted, _temp: temp })
 }
 
+/// Read-only native history preflight. Reports aggregate structure only, never
+/// message text, account identifiers, credentials or database file names.
+pub fn validate_native_history_sample(
+    root: &std::path::Path,
+    passphrase: &str,
+    compatibility: i64,
+) -> Result<serde_json::Value> {
+    use std::io::Read;
+    if !matches!(compatibility, 3 | 4) {
+        anyhow::bail!("P0.2: select a supported SQLCipher profile (3 or 4)");
+    }
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(root.join("Database").join("_production"))? {
+        let path = entry?.path().join("Core").join("Message");
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    if dirs.len() != 1 {
+        anyhow::bail!("P0.2: select a root with exactly one native account");
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&dirs[0])? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.path().extension().and_then(|v| v.to_str()) == Some("db")
+        {
+            paths.push((entry.metadata()?.len(), entry.path()));
+        }
+    }
+    paths.sort();
+    let available = paths.len();
+    let mut samples = Vec::new();
+    for (size, path) in paths.into_iter().take(5) {
+        let mut row = serde_json::json!({"bytes": size});
+        let mut header = [0_u8; 16];
+        if std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut header)).is_err() {
+            row["status"] = serde_json::json!("HEADER_READ_FAILED");
+        } else {
+            let encrypted = &header != b"SQLite format 3\x00";
+            row["header"] = serde_json::json!(if encrypted { "NONSTANDARD" } else { "SQLITE" });
+            if encrypted && passphrase.is_empty() {
+                row["status"] = serde_json::json!("AUTH_REQUIRED_OR_UNKNOWN_FORMAT");
+            } else if size > 20 * 1024 * 1024 {
+                row["status"] = serde_json::json!("SKIPPED_SAMPLE_SIZE_LIMIT");
+            } else {
+                match open_native_snapshot(&path, passphrase, compatibility) {
+                    Err(_) => row["status"] = serde_json::json!("OPEN_OR_INTEGRITY_FAILED"),
+                    Ok(source) => {
+                        let schema = source.conn.prepare(
+                            "SELECT msgId, cliMsgId, fromUid, toUid, dName, msgType, sendDttm, message, quote FROM message LIMIT 0",
+                        );
+                        if schema.is_err() {
+                            row["status"] = serde_json::json!("SCHEMA_MISMATCH");
+                        } else {
+                            let counts = source.conn.query_row(
+                                "SELECT count(*), COALESCE(sum(CASE WHEN
+                                    (typeof(msgId) = 'text' AND length(msgId) > 0)
+                                    OR (typeof(cliMsgId) = 'text' AND length(cliMsgId) > 0)
+                                    THEN 0 ELSE 1 END), 0)
+                                 FROM message",
+                                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                            );
+                            match counts {
+                                Ok((count, invalid_ids)) => {
+                                    row["rows"] = serde_json::json!(count);
+                                    row["rows_without_supported_id"] = serde_json::json!(invalid_ids);
+                                    row["status"] = serde_json::json!(if count == 0 {
+                                        "EMPTY_MESSAGE_TABLE"
+                                    } else if invalid_ids > 0 {
+                                        "MESSAGE_ID_SCHEMA_MISMATCH"
+                                    } else {
+                                        "READABLE_MESSAGE_SCHEMA"
+                                    });
+                                }
+                                Err(_) => row["status"] = serde_json::json!("MESSAGE_QUERY_FAILED"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        samples.push(row);
+    }
+    Ok(serde_json::json!({
+        "preflight": "P0.2",
+        "profile": compatibility,
+        "available_databases": available,
+        "sampled_databases": samples.len(),
+        "samples": samples,
+        "payload_validation": "NOT_PERFORMED",
+        "destination_database_opened": false,
+        "network_used": false
+    }))
+}
+
 /// Scan native message databases using the standard SQLCipher reader.
 /// The database credential is supplied by the operator, not recovered or guessed.
 fn scan_and_import_zalo_data_dir(
@@ -3762,5 +3858,66 @@ mod p01_sqlcipher_regression {
         assert_eq!(second.messages_imported, 0);
         let text: String = dst.conn.query_row("SELECT text FROM messages WHERE msg_id = 'synthetic-id'", [], |r| r.get(0)).unwrap();
         assert_eq!(text, "original synthetic text");
+    }
+}
+
+#[cfg(test)]
+mod p02_native_validation {
+    use super::*;
+    const FIXTURE_KEY: &str = "synthetic-p02-ci-test-only";
+
+    fn fixture(encrypted: bool, valid_schema: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Database/_production/synthetic/Core/Message");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("fixture.db");
+        let conn = Connection::open(&path).unwrap();
+        if encrypted {
+            conn.pragma_update(None, "key", FIXTURE_KEY).unwrap();
+            conn.pragma_update(None, "cipher_compatibility", 4).unwrap();
+        }
+        if valid_schema {
+            conn.execute_batch("CREATE TABLE message(msgId TEXT, cliMsgId TEXT, fromUid TEXT, toUid TEXT, dName TEXT, msgType INTEGER, sendDttm TEXT, message TEXT, quote TEXT);
+                INSERT INTO message VALUES ('fixture-id', '', 'sender', 'receiver', 'Fixture', 1, '1000', 'synthetic-only', NULL);").unwrap();
+        } else {
+            conn.execute_batch("CREATE TABLE other_table (id INTEGER);").unwrap();
+        }
+        drop(conn);
+        (root, path)
+    }
+
+    #[test]
+    fn p02_auth_gate_and_schema_validation() {
+        let (root, path) = fixture(true, true);
+        let before = std::fs::read(&path).unwrap();
+        let missing = validate_native_history_sample(root.path(), "", 4).unwrap();
+        assert_eq!(missing["samples"][0]["status"], "AUTH_REQUIRED_OR_UNKNOWN_FORMAT");
+        let wrong = validate_native_history_sample(root.path(), "synthetic-wrong", 4).unwrap();
+        assert_eq!(wrong["samples"][0]["status"], "OPEN_OR_INTEGRITY_FAILED");
+        let good = validate_native_history_sample(root.path(), FIXTURE_KEY, 4).unwrap();
+        assert_eq!(good["samples"][0]["status"], "READABLE_MESSAGE_SCHEMA");
+        assert_eq!(good["samples"][0]["rows"], 1);
+        assert_eq!(good["destination_database_opened"], false);
+        assert_eq!(good["payload_validation"], "NOT_PERFORMED");
+        assert!(!good.to_string().contains("synthetic-only"));
+        assert!(!good.to_string().contains(FIXTURE_KEY));
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn p02_rejects_incompatible_schema() {
+        let (root, _) = fixture(false, false);
+        let result = validate_native_history_sample(root.path(), "", 4).unwrap();
+        assert_eq!(result["samples"][0]["status"], "SCHEMA_MISMATCH");
+    }
+
+    #[test]
+    fn p02_plain_message_schema_is_readable() {
+        let (root, path) = fixture(false, true);
+        let before = std::fs::read(&path).unwrap();
+        let result = validate_native_history_sample(root.path(), "", 4).unwrap();
+        assert_eq!(result["samples"][0]["status"], "READABLE_MESSAGE_SCHEMA");
+        assert_eq!(result["samples"][0]["rows"], 1);
+        assert_eq!(before, std::fs::read(&path).unwrap());
     }
 }

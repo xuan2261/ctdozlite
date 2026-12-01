@@ -103,6 +103,10 @@ path = "src/bin/call_probe.rs"
 name = "view_feed"
 path = "src/bin/view_feed.rs"
 
+[[bin]]
+name = "import_preflight"
+path = "src/bin/import_preflight.rs"
+
 [package.metadata.deb]
 name = "ctdozlite"
 maintainer = "TIPC1110 <tienichpc1110@gmail.com>"
