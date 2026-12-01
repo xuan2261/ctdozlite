@@ -2703,9 +2703,9 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
 
     // Native layout must be handled before unrelated top-level caches.
     if src.is_dir() && src.join("Database").join("_production").is_dir() {
-        scan_and_import_zalo_data_dir(src, &mut dst, &mut report)?;
+        scan_and_import_zalo_data_dir(src, dst_db_path, &mut dst, &mut report)?;
         if report.threads_imported == 0 && report.messages_imported == 0 {
-            anyhow::bail!("P0: no readable non-empty ZaloPC conversations");
+            anyhow::bail!("P0.1: no readable non-empty ZaloPC conversations");
         }
         return Ok(report);
     }
@@ -2872,126 +2872,149 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
     Ok(report)
 }
 
-/// Scan a directory for Zalo PC's `Core/Message` database folder and `Index.db`, decrypting and importing them.
+/// Native input is copied, never opened for writes. No decrypted DB is exported.
+struct NativeReadSnapshot {
+    conn: Connection,
+    encrypted: bool,
+    _temp: tempfile::TempDir,
+}
+
+fn open_native_snapshot(
+    source: &std::path::Path,
+    passphrase: &str,
+    compatibility: i64,
+) -> Result<NativeReadSnapshot> {
+    use std::io::Read;
+    use rusqlite::OpenFlags;
+
+    let mut header = [0u8; 16];
+    std::fs::File::open(source)?.read_exact(&mut header)
+        .map_err(|_| anyhow::anyhow!("P0.1: database header is truncated"))?;
+    let encrypted = &header != b"SQLite format 3\x00";
+    if encrypted && passphrase.is_empty() {
+        anyhow::bail!("P0.1: encrypted source requires its authorized database passphrase");
+    }
+
+    let temp = tempfile::Builder::new().prefix("ctdozlite-native-").tempdir()?;
+    let snapshot = temp.path().join("source.db");
+    std::fs::copy(source, &snapshot)?;
+    // The WAL is part of the committed database; the SHM index can be rebuilt.
+    // Never checkpoint, rekey, migrate or edit the original files.
+    for suffix in ["-wal", "-journal"] {
+        let mut original = source.as_os_str().to_os_string();
+        original.push(suffix);
+        let original = std::path::PathBuf::from(original);
+        if original.is_file() {
+            let mut target = snapshot.as_os_str().to_os_string();
+            target.push(suffix);
+            std::fs::copy(original, std::path::PathBuf::from(target))?;
+        }
+    }
+
+    let conn = Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| anyhow::anyhow!("P0.1: cannot open read-only snapshot"))?;
+    if encrypted {
+        // Accept one supplied credential and one explicitly selected profile.
+        // Do not guess passwords, downgrade HMAC, or modify the source format.
+        conn.pragma_update(None, "key", passphrase)
+            .map_err(|_| anyhow::anyhow!("P0.1: cannot initialize database access"))?;
+        conn.pragma_update(None, "cipher_compatibility", compatibility)
+            .map_err(|_| anyhow::anyhow!("P0.1: cannot initialize SQLCipher compatibility"))?;
+        let version: String = conn.query_row("PRAGMA cipher_version", [], |r| r.get(0))
+            .map_err(|_| anyhow::anyhow!("P0.1: SQLCipher backend unavailable"))?;
+        if version.is_empty() {
+            anyhow::bail!("P0.1: SQLCipher backend unavailable");
+        }
+    }
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .map_err(|_| anyhow::anyhow!(
+            "P0.1: cannot authenticate/read database; credential, format, profile or integrity mismatch"
+        ))?;
+    conn.pragma_update(None, "query_only", true)?;
+    let check: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|_| anyhow::anyhow!("P0.1: database integrity check failed"))?;
+    if check != "ok" {
+        anyhow::bail!("P0.1: database integrity check failed");
+    }
+    Ok(NativeReadSnapshot { conn, encrypted, _temp: temp })
+}
+
+/// Scan native message databases using the standard SQLCipher reader.
+/// The database credential is supplied by the operator, not recovered or guessed.
 fn scan_and_import_zalo_data_dir(
     root: &std::path::Path,
+    dst_db_path: &str,
     dst: &mut MessageStore,
     report: &mut ImportReport,
 ) -> Result<()> {
-    // 1. Recover the 32-char XOR key from Local Storage LevelDB if present
-    let mut cipher_key = recover_zalo_localstorage_key(root);
-    if cipher_key.is_empty() {
-        cipher_key = "de039414865b856ea650d3305b1f387f".to_string();
+    let passphrase = std::env::var("CTDOZLITE_IMPORT_DB_PASSPHRASE").unwrap_or_default();
+    let payload_key = std::env::var("CTDOZLITE_IMPORT_PAYLOAD_KEY").unwrap_or_default();
+    let compatibility: i64 = match std::env::var("CTDOZLITE_IMPORT_DB_PROFILE") {
+        Ok(v) => v.parse().map_err(|_| anyhow::anyhow!("P0.1: invalid SQLCipher profile"))?,
+        Err(std::env::VarError::NotPresent) => 4,
+        Err(_) => anyhow::bail!("P0.1: invalid SQLCipher profile"),
+    };
+    if !matches!(compatibility, 3 | 4) {
+        anyhow::bail!("P0.1: supported SQLCipher profiles are 3 and 4");
     }
 
-    let mut message_dirs = Vec::new();
-    let mut index_files = Vec::new();
+    let prod = root.join("Database").join("_production");
+    let mut cores = Vec::new();
+    for entry in std::fs::read_dir(prod)? {
+        let core = entry?.path().join("Core");
+        if core.join("Message").is_dir() {
+            cores.push(core);
+        }
+    }
+    if cores.len() != 1 {
+        anyhow::bail!("P0.1: expected exactly one native account with Core/Message");
+    }
 
-    let search_roots = vec![root.to_path_buf()];
-
-    for s_root in search_roots {
-        let prod = s_root.join("Database").join("_production");
-        if let Ok(entries) = std::fs::read_dir(&prod) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let msg_dir = p.join("Core").join("Message");
-                    if msg_dir.is_dir() {
-                        message_dirs.push(msg_dir);
-                    }
-                    let idx_file = p.join("Core").join("Index.db");
-                    if idx_file.is_file() {
-                        index_files.push(idx_file);
-                    }
-                }
-            }
+    let core = &cores[0];
+    if let Some(account) = std::path::Path::new(dst_db_path).file_stem()
+        .and_then(|s| s.to_str()).and_then(|s| s.strip_suffix("_history"))
+    {
+        if core.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) != Some(account) {
+            anyhow::bail!("P0.1: source and destination account differ");
+        }
+    }
+    let mut names = std::collections::HashMap::new();
+    let index = core.join("Index.db");
+    if index.is_file() {
+        if let Ok(snapshot) = open_native_snapshot(&index, &passphrase, compatibility) {
+            // Contact labels are optional; never substitute another account's index.
+            let _ = query_names_from_index_db(&snapshot.conn, &mut names);
         }
     }
 
-    let mut id_to_name: std::collections::HashMap<String, (String, bool)> =
-        std::collections::HashMap::new();
-    for idx_path in index_files {
-        if let Ok(bytes) = std::fs::read(&idx_path) {
-            if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cipher_key.as_bytes()) {
-                let tmp_p = std::env::temp_dir().join(format!("idx_{}.db", std::process::id()));
-                if std::fs::write(&tmp_p, &dec).is_ok() {
-                    if let Ok(conn) = Connection::open(&tmp_p) {
-                        let _ = query_names_from_index_db(&conn, &mut id_to_name);
-                    }
-                    let _ = std::fs::remove_file(&tmp_p);
-                }
-            }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(core.join("Message"))? {
+        let p = entry?.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("db") {
+            paths.push(p);
         }
     }
-
-    if message_dirs.is_empty() {
-        anyhow::bail!("P0: no native Core/Message directory found");
+    paths.sort();
+    if paths.is_empty() {
+        anyhow::bail!("P0.1: no native message databases");
     }
-    for msg_dir in message_dirs {
-        {
-            let entries = std::fs::read_dir(msg_dir)
-                .map_err(|_| anyhow::anyhow!("P0: cannot list native message directory"))?;
-            for entry in entries {
-                let entry = entry
-                    .map_err(|_| anyhow::anyhow!("P0: cannot read native directory entry"))?;
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("db") {
-                    let stem = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cipher_key.as_bytes()) {
-                            let tmp_p = std::env::temp_dir().join(format!(
-                                "msg_{}_{}.db",
-                                std::process::id(),
-                                stem
-                            ));
-                            if std::fs::write(&tmp_p, &dec).is_ok() {
-                                if let Ok(conn) = Connection::open(&tmp_p) {
-                                    let thread_id = stem.clone();
-                                    let (t_name, is_group) =
-                                        id_to_name.get(&thread_id).cloned().unwrap_or_else(|| {
-                                            (
-                                                format!("Người dùng {thread_id}"),
-                                                thread_id.starts_with('g'),
-                                            )
-                                        });
-                                    let outcome = import_message_table(
-                                        &conn,
-                                        dst,
-                                        &thread_id,
-                                        &t_name,
-                                        is_group,
-                                        &cipher_key,
-                                        report,
-                                    );
-                                    drop(conn);
-                                    let _ = std::fs::remove_file(&tmp_p);
-                                    outcome.map_err(|_| {
-                                        anyhow::anyhow!("P0: native message schema/query/write failed")
-                                    })?;
-                                } else {
-                                    let _ = std::fs::remove_file(&tmp_p);
-                                    anyhow::bail!("P0: cannot open temporary native database");
-                                }
-                                let _ = std::fs::remove_file(&tmp_p);
-                            } else {
-                                let _ = std::fs::remove_file(&tmp_p);
-                                anyhow::bail!("P0: cannot write temporary native database");
-                            }
-                        } else {
-                            anyhow::bail!("P0: native database format incompatible or unreadable");
-                        }
-                    } else {
-                        anyhow::bail!("P0: cannot read native message database");
-                    }
-                }
-            }
+    for p in paths {
+        let thread_id = p.file_stem().and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("P0.1: invalid conversation filename"))?;
+        let (name, is_group) = names.get(thread_id).cloned()
+            .unwrap_or_else(|| (format!("Người dùng {thread_id}"), thread_id.starts_with('g')));
+        let source = open_native_snapshot(&p, &passphrase, compatibility)
+            .map_err(|e| anyhow::anyhow!("{}: {} (previous conversations may already be committed)", thread_id, e))?;
+        // DB authentication does not establish that its separate message payload is readable.
+        if source.encrypted && payload_key.is_empty() {
+            anyhow::bail!("P0.1: database opened successfully; native message payload access must be established before import");
         }
+        import_message_table(&source.conn, dst, thread_id, &name, is_group, &payload_key, report)
+            .map_err(|_| anyhow::anyhow!(
+                "P0.1: native message schema/query/write failed for {}; previous conversations may already be committed",
+                thread_id
+            ))?;
     }
-
     Ok(())
 }
 
@@ -3155,7 +3178,14 @@ fn import_message_table(
 
         let mut added = 0;
         for m in &msgs {
-            if dst.upsert_message(m)? {
+            if m.msg_id.is_empty() {
+                anyhow::bail!("P0.1: source message has no stable ID");
+            }
+            let exists: bool = dst.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE msg_id = ?1)",
+                params![m.msg_id], |r| r.get(0),
+            )?;
+            if !exists && dst.upsert_message(m)? {
                 added += 1;
             }
         }
@@ -3642,7 +3672,7 @@ mod p0_import_regression {
         let result = import_history_from_path(&src, dst.to_str().unwrap());
         let _ = std::fs::remove_dir_all(&root);
         let err = result.expect_err("empty native source cannot be reported as successful");
-        assert!(err.to_string().contains("P0:"), "native route should give diagnostic");
+        assert!(err.to_string().contains("P0.1:"), "native route should give diagnostic");
     }
 
     #[test]
@@ -3652,5 +3682,85 @@ mod p0_import_regression {
         let mut report = ImportReport::default();
         assert!(import_message_table(&source, &mut dst, "synthetic", "synthetic", false, "", &mut report).is_err());
         assert_eq!(report.messages_imported, 0);
+    }
+}
+
+#[cfg(test)]
+mod p01_sqlcipher_regression {
+    use super::*;
+
+    const TEST_PASSPHRASE: &str = "synthetic-ci-fixture-not-a-real-credential";
+
+    fn create_fixture(path: &std::path::Path, profile: Option<i64>) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        if let Some(profile) = profile {
+            conn.pragma_update(None, "key", TEST_PASSPHRASE).unwrap();
+            conn.pragma_update(None, "cipher_compatibility", profile).unwrap();
+        }
+        conn.execute_batch("CREATE TABLE fixture (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO fixture(body) VALUES ('synthetic');").unwrap();
+        conn
+    }
+
+    #[test]
+    fn p01_plain_sqlite_source_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.db");
+        drop(create_fixture(&path, None));
+        let before = std::fs::read(&path).unwrap();
+        let snapshot = open_native_snapshot(&path, "", 4).unwrap();
+        assert_eq!(snapshot.conn.query_row("SELECT count(*) FROM fixture", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert!(snapshot.conn.execute("DELETE FROM fixture", []).is_err());
+        drop(snapshot);
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn p01_encrypted_profile_and_wrong_key() {
+        for profile in [3, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("encrypted.db");
+            drop(create_fixture(&path, Some(profile)));
+            assert!(!std::fs::read(&path).unwrap().starts_with(b"SQLite format 3\x00"));
+            assert!(open_native_snapshot(&path, "", profile).is_err());
+            assert!(open_native_snapshot(&path, "synthetic-wrong-key", profile).is_err());
+            let source = open_native_snapshot(&path, TEST_PASSPHRASE, profile).unwrap();
+            assert_eq!(source.conn.query_row("SELECT count(*) FROM fixture", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn p01_wal_snapshot_includes_committed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.db");
+        let writer = create_fixture(&path, Some(4));
+        let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.execute("INSERT INTO fixture(body) VALUES ('committed-wal')", []).unwrap();
+        assert!(dir.path().join("wal.db-wal").is_file());
+        let before = std::fs::read(&path).unwrap();
+        let wal_before = std::fs::read(dir.path().join("wal.db-wal")).unwrap();
+        let source = open_native_snapshot(&path, TEST_PASSPHRASE, 4).unwrap();
+        assert_eq!(source.conn.query_row("SELECT count(*) FROM fixture", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(source);
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        assert_eq!(wal_before, std::fs::read(dir.path().join("wal.db-wal")).unwrap());
+    }
+
+    #[test]
+    fn p01_import_preserves_existing_messages() {
+        let src = Connection::open_in_memory().unwrap();
+        src.execute_batch("CREATE TABLE message(msgId TEXT, cliMsgId TEXT, fromUid TEXT, toUid TEXT, dName TEXT, msgType INTEGER, sendDttm TEXT, message TEXT, quote TEXT);
+            INSERT INTO message VALUES ('synthetic-id', '', 'sender', 'receiver', 'Sender', 1, '1000', 'original synthetic text', NULL);").unwrap();
+        let mut dst = MessageStore::open(":memory:").unwrap();
+        let mut report = ImportReport::default();
+        import_message_table(&src, &mut dst, "fixture", "Fixture", false, "", &mut report).unwrap();
+        assert_eq!(report.messages_imported, 1);
+        src.execute("UPDATE message SET message = 'changed synthetic text', quote = 'synthetic-quote'", []).unwrap();
+        let mut second = ImportReport::default();
+        import_message_table(&src, &mut dst, "fixture", "Fixture", false, "", &mut second).unwrap();
+        assert_eq!(second.messages_imported, 0);
+        let text: String = dst.conn.query_row("SELECT text FROM messages WHERE msg_id = 'synthetic-id'", [], |r| r.get(0)).unwrap();
+        assert_eq!(text, "original synthetic text");
     }
 }

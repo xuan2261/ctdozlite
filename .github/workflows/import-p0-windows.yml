@@ -1,7 +1,7 @@
-name: Import P0 - Windows diagnostic build
+name: Import P0.1 - Windows compatibility build
 on:
   push:
-    branches: [fix/import-history-p0-ci]
+    branches: [fix/import-history-p01-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,8 +16,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Ensure Perl for bundled OpenSSL
+        shell: pwsh
+        run: |
+          if (!(Get-Command perl -ErrorAction SilentlyContinue)) { throw "Perl is required for the vendored OpenSSL build" }
+          perl -v
       - name: Repository invariants
         run: python scripts/check_invariants.py
+      - name: SQLCipher compatibility regressions
+        shell: pwsh
+        run: |
+          cargo test --locked --lib p01_sqlcipher_regression -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "SQLCipher regression failed" }
       - name: Rust tests
         run: cargo test --locked
       - name: Build portable diagnostic executable
@@ -26,15 +36,15 @@ jobs:
           cargo build --release --locked --bin ctdozlite
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/ctdozlite.exe dist/ctdozlite-0.1.5-p0-diagnostic-windows-x64.exe
+          Copy-Item target/release/ctdozlite.exe dist/ctdozlite-0.1.5-p01-compatibility-windows-x64.exe
           Copy-Item LICENSE-MIT,LICENSE-APACHE dist/
-          $file = Get-Item dist/ctdozlite-0.1.5-p0-diagnostic-windows-x64.exe
+          $file = Get-Item dist/ctdozlite-0.1.5-p01-compatibility-windows-x64.exe
           $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($file.Name)" | Set-Content dist/SHA256SUMS.txt
           git rev-parse HEAD | Set-Content dist/BUILD_COMMIT.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ctdozlite-p0-diagnostic-windows-x64
+          name: ctdozlite-p01-compatibility-windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 14
