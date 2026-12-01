@@ -5053,21 +5053,44 @@ impl ZaloGuiApp {
                                     (tid, m_title, m_avt, is_grp, m_body)
                                 })
                                 .collect();
-                        #[cfg(target_os = "windows")]
-                        if let Some((tid, title, avt, is_grp, body)) =
-                            masked_reactions.last().cloned()
-                        {
-                            self.incoming_popup = Some(IncomingPopupState::new(
-                                tid, title, body, avt, is_grp, 1,
-                            ));
-                            ctx.request_repaint();
-                        }
-                        #[cfg(not(target_os = "windows"))]
-                        for (title, body) in reaction_os_notify_payloads(
-                            self.should_mask_notifications(),
-                            &masked_reactions,
-                        ) {
-                            crate::os_notify::notify(&title, &body);
+                        match self.settings.tray_bubble_mode {
+                            TrayBubbleMode::Off => {}
+                            TrayBubbleMode::Simple => {
+                                let simple_body =
+                                    format_simple_tray_notification(masked_reactions.len());
+                                #[cfg(target_os = "windows")]
+                                if let Some((tid, _, _, is_grp, _)) = masked_reactions.last() {
+                                    self.incoming_popup = Some(IncomingPopupState::new(
+                                        tid.clone(),
+                                        "ctdozlite".to_string(),
+                                        simple_body.clone(),
+                                        None,
+                                        *is_grp,
+                                        masked_reactions.len(),
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                crate::os_notify::notify("ctdozlite", &simple_body);
+                            }
+                            TrayBubbleMode::Full => {
+                                #[cfg(target_os = "windows")]
+                                if let Some((tid, title, avt, is_grp, body)) =
+                                    masked_reactions.last().cloned()
+                                {
+                                    self.incoming_popup = Some(IncomingPopupState::new(
+                                        tid, title, body, avt, is_grp, 1,
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                for (title, body) in reaction_os_notify_payloads(
+                                    self.should_mask_notifications(),
+                                    &masked_reactions,
+                                ) {
+                                    crate::os_notify::notify(&title, &body);
+                                }
+                            }
                         }
                         if reactions_sound_on {
                             #[cfg(target_os = "windows")]
@@ -7766,24 +7789,52 @@ impl ZaloGuiApp {
             if self.settings.play_notification_sound {
                 crate::media::play_notification_chime();
             }
-            #[cfg(target_os = "windows")]
-            if self.is_parked_in_windows_tray() {
-                self.notify_windows_tray();
-                return;
+            match self.settings.tray_bubble_mode {
+                TrayBubbleMode::Off => {}
+                TrayBubbleMode::Simple => {
+                    let total_unread = self.unread_counts.values().sum::<usize>()
+                        + self.background_unread.values().sum::<usize>();
+                    let simple_body = format_simple_tray_notification(total_unread);
+                    #[cfg(target_os = "windows")]
+                    if self.is_parked_in_windows_tray() {
+                        self.notify_windows_tray_with_count("Bạn có tin nhắn mới", total_unread);
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.incoming_popup = Some(IncomingPopupState::new(
+                            String::new(),
+                            "ctdozlite".to_string(),
+                            simple_body,
+                            None,
+                            false,
+                            total_unread,
+                        ));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    crate::os_notify::notify("ctdozlite", &simple_body);
+                }
+                TrayBubbleMode::Full => {
+                    #[cfg(target_os = "windows")]
+                    if self.is_parked_in_windows_tray() {
+                        self.notify_windows_tray();
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some((title, body)) = banners.last().cloned() {
+                        self.incoming_popup = Some(IncomingPopupState::new(
+                            String::new(),
+                            title,
+                            body,
+                            None,
+                            false,
+                            activity.incoming,
+                        ));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    crate::os_notify::notify_chat_batch(&banners);
+                }
             }
-            #[cfg(target_os = "windows")]
-            if let Some((title, body)) = banners.last().cloned() {
-                self.incoming_popup = Some(IncomingPopupState::new(
-                    String::new(),
-                    title,
-                    body,
-                    None,
-                    false,
-                    activity.incoming,
-                ));
-            }
-            #[cfg(not(target_os = "windows"))]
-            crate::os_notify::notify_chat_batch(&banners);
         }
     }
 
@@ -8245,12 +8296,18 @@ impl ZaloGuiApp {
     /// Show a Windows tray balloon while leaving sound preference to the application chime.
     #[cfg(windows)]
     fn notify_windows_tray_with_body(&self, body: &str) {
+        self.notify_windows_tray_with_count(body, self.unread_counts.values().sum());
+    }
+
+    /// Show a Windows tray balloon with an explicit unread count for Simple mode.
+    #[cfg(windows)]
+    fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
         if self.settings.tray_bubble_mode == TrayBubbleMode::Off {
             return;
         }
         if let Some(tray) = &self.windows_tray {
             let effective = if self.settings.tray_bubble_mode == TrayBubbleMode::Simple {
-                format_simple_tray_notification(self.unread_counts.values().sum())
+                format_simple_tray_notification(unread_count)
             } else {
                 tray_notification_body(self.should_mask_notifications(), body).to_string()
             };

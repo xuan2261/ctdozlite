@@ -859,18 +859,24 @@ impl ZaloGuiApp {
                                         .color(pal.primary_hover),
                                 );
                                 ui.add_space(4.0);
-                                let text_resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&simple_text)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(pal.text_primary),
-                                        )
-                                        .sense(Sense::click()),
+                                let label_sense = if allow_interact {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                };
+                                let mut text_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&simple_text)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal.text_primary),
                                     )
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                if text_resp.clicked() {
+                                    .sense(label_sense),
+                                );
+                                if allow_interact {
+                                    text_resp = text_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                }
+                                if allow_interact && text_resp.clicked() {
                                     jump_to_tid = Some(tid_cl.clone());
                                     close_popup = true;
                                 }
@@ -890,7 +896,8 @@ impl ZaloGuiApp {
                                     }
                                 });
                             });
-                            if !close_popup
+                            if allow_interact
+                                && !close_popup
                                 && vp_ctx.input(|i| i.pointer.primary_clicked())
                                 && vp_ctx
                                     .input(|i| i.pointer.interact_pos())
@@ -2139,7 +2146,14 @@ impl ZaloGuiApp {
                                                         render_toggle_switch(ui, &mut self.settings.close_to_tray, pal);
                                                     });
                                                 });
-                                                ui.label(RichText::new("Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)").color(pal.text_secondary).size(11.5));
+                                                let close_to_tray_desc = if cfg!(target_os = "macos") {
+                                                    "Nhấn nút đóng (X) sẽ thu nhỏ ứng dụng xuống Dock thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
+                                                } else if cfg!(target_os = "linux") {
+                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống khi phiên làm việc hỗ trợ khay (X11); trên Wayland hoặc khi không có khay ứng dụng sẽ thoát (Ctrl+Q để thoát hẳn)"
+                                                } else {
+                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
+                                                };
+                                                ui.label(RichText::new(close_to_tray_desc).color(pal.text_secondary).size(11.5));
                                                 if self.settings.close_to_tray != previous_close_to_tray {
                                                     self.settings.save();
                                                 }
