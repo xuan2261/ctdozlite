@@ -9903,57 +9903,6 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
             else {
                 continue;
             };
-            if parsed.oa_card.is_none() {
-                let raw_mt = m_val.get("msgType").and_then(Value::as_str).unwrap_or("");
-                let cval = m_val.get("content");
-                let has_structured_content = cval.is_some_and(|v| {
-                    v.is_object()
-                        || v.is_array()
-                        || v.as_str().is_some_and(|s| {
-                            let t = s.trim_start();
-                            t.starts_with('{') || t.starts_with('[')
-                        })
-                });
-                if raw_mt.contains("webcontent")
-                    || raw_mt.contains("list")
-                    || raw_mt.contains("oa")
-                    || raw_mt.contains("ecard")
-                    || has_structured_content
-                {
-                    let c_keys: String = match cval {
-                        Some(Value::Object(map)) => {
-                            let mut ks: Vec<&str> = map.keys().map(String::as_str).collect();
-                            ks.sort_unstable();
-                            format!("obj[{}]", ks.join(","))
-                        }
-                        Some(Value::Array(arr)) => format!("arr({})", arr.len()),
-                        Some(Value::String(s)) => {
-                            if let Ok(pv) = serde_json::from_str::<Value>(s.trim()) {
-                                match pv {
-                                    Value::Object(map) => {
-                                        let mut ks: Vec<&str> =
-                                            map.keys().map(String::as_str).collect();
-                                        ks.sort_unstable();
-                                        format!("json_str_obj[{}]", ks.join(","))
-                                    }
-                                    Value::Array(arr) => format!("json_str_arr({})", arr.len()),
-                                    _ => format!("str({})", s.len()),
-                                }
-                            } else {
-                                format!("str({})", s.len())
-                            }
-                        }
-                        Some(_) => "other".into(),
-                        None => "none".into(),
-                    };
-                    let has_params = m_val.get("params").is_some();
-                    crate::logger::log_sync(&format!(
-                        "preview_diag tid={} mid={} mt={} content={} has_params={}",
-                        tid, parsed.id, raw_mt, c_keys, has_params
-                    ));
-                }
-            }
-
             if let Some(thread_index) = threads.iter().position(|thread| thread.id == tid) {
                 let t = &mut threads[thread_index];
                 let identities = &mut message_indices[thread_index];
@@ -12005,10 +11954,8 @@ pub fn send_sync_v2_request_with_queries(
     noised_ids: &[String],
 ) -> Result<bool> {
     let sync_data = build_sync_v2_payload(s, sync_id, noised_ids)?;
-    crate::logger::log_sync(&format!(
-        "590 payload: {}",
-        sync_data.to_string().chars().take(600).collect::<String>()
-    ));
+    // Keep only the request size, not device identity, keys or partition identifiers.
+    crate::logger::log_sync(&format!("590 prepared: partitions={}", noised_ids.len()));
     let sent_ws = crate::socket::send_sync_message_ws_request(&sync_data);
     crate::logger::log_sync(&format!(
         "590 gửi: sync={} ws_590={}",
