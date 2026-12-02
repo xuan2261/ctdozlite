@@ -1055,22 +1055,20 @@ fn phone_sync_completion_message(
     if let Some(err) = error {
         return format!("⚠️ Đồng bộ thất bại: {err}");
     }
-    let prefix = if cancelled {
-        "Đã dừng"
-    } else if !warnings.is_empty() {
-        "Đồng bộ chưa đầy đủ"
-    } else {
-        "Đã hoàn tất"
-    };
+    let prefix = crate::history_sync::sync_outcome_label(
+        added,
+        cancelled,
+        phone_error.is_some() || !warnings.is_empty(),
+    );
     let phone_note = match phone_error {
         Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
-        None => "Lịch sử điện thoại chưa được tải vào ứng dụng.".to_string(),
+        None => "Chưa có thống kê riêng xác nhận lịch sử nhận từ điện thoại.".to_string(),
     };
     let warning_note = warnings
         .first()
         .map(|first| format!(" · {} lỗi tải dữ liệu (vd. {first})", warnings.len()))
         .unwrap_or_default();
-    format!("{prefix} yêu cầu: {added} tin mới từ Cloud/Nhóm ({active_threads} hội thoại). {phone_note}{warning_note}")
+    format!("{prefix}: {added} tin mới (tổng hợp, chưa tách nguồn), {active_threads} hội thoại có tin nhắn. {phone_note}{warning_note}")
 }
 
 #[derive(Debug, Clone)]

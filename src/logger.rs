@@ -149,6 +149,8 @@ pub fn log_error(context: &str, err: &str) {
 /// chẩn đoán đồng bộ điện thoại. Xoay file khi > 1MB.
 pub fn log_sync(msg: &str) {
     use std::io::Write;
+    static SYNC_LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SYNC_LOG_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let candidates: [std::path::PathBuf; 2] = [
         std::path::PathBuf::from("sync_debug.log"),
         std::env::temp_dir().join("ctdozlite_sync_debug.log"),
