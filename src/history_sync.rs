@@ -314,6 +314,18 @@ where
     sync_phone_messages_opts(s, poll_state, threads, true, on_progress).await
 }
 
+pub(crate) fn sync_outcome_label(added: usize, cancelled: bool, partial: bool) -> &'static str {
+    if cancelled {
+        "Đã dừng"
+    } else if partial {
+        "Đồng bộ chưa đầy đủ"
+    } else if added == 0 {
+        "Không có tin nhắn mới"
+    } else {
+        "Kết thúc yêu cầu"
+    }
+}
+
 /// Detailed result for the GUI so partial fetch failures are not reported as success.
 #[derive(Debug, Default)]
 pub(crate) struct PhoneSyncReport {
@@ -420,6 +432,7 @@ where
     let pub_key = generate_sync_public_key_for(&uin);
     let before_total: usize = threads.iter().map(|t| t.messages.len()).sum();
     let mut warnings = Vec::new();
+    let mut v2_issue = None;
 
     if send_phone_prompt {
         set_last_mobile_sync_status(None);
@@ -440,6 +453,10 @@ where
         crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
 
         let mut v2_sync_id = start_sync_v2_session(s, &partitions).await;
+        if v2_sync_id.is_none() {
+            v2_issue = Some("Sync V2: không khởi tạo hoặc gửi được yêu cầu; kiểm tra thành phần phụ thuộc và log cục bộ");
+            crate::logger::log_sync("S2 V2_START_FAILED");
+        }
 
         let mut v2_got_response = false;
         let probe_start = std::time::Instant::now();
@@ -468,6 +485,8 @@ where
         let mut v1_request = None;
         if !v2_got_response {
             if let Some(sid) = v2_sync_id.take() {
+                v2_issue = Some("Sync V2: đã gửi yêu cầu nhưng chưa nhận phản hồi trong cửa sổ chờ");
+                crate::logger::log_sync("S2 V2_NO_RESPONSE");
                 crate::logger::log_sync(&format!(
                     "V2 chưa có phản hồi từ điện thoại sau {:.1}s; chuyển sang V1",
                     probe_start.elapsed().as_secs_f64()
@@ -942,19 +961,21 @@ where
     let mobile_added = sync_v2_imported_count();
     let added = (db_added + mobile_added).max(after_total.saturating_sub(before_total));
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
-    let final_msg = if !warnings.is_empty() {
-        format!(
-            "⚠️ Đồng bộ chưa đầy đủ: +{added} tin nhắn ({active_threads} hội thoại), {} lỗi tải dữ liệu (vd. {})",
-            warnings.len(),
-            warnings[0]
-        )
-    } else if let Some(phone_note) = last_mobile_sync_status() {
-        format!(
-            "{phone_note} · Đã đồng bộ Cloud/Nhóm: +{added} tin nhắn ({active_threads} hội thoại)"
-        )
-    } else {
-        format!("✅ Đã gửi yêu cầu tới điện thoại & đồng bộ Cloud/Nhóm: +{added} tin nhắn ({active_threads} hội thoại). Hãy mở Zalo trên điện thoại để xác nhận nếu muốn kéo tin nhắn 1-1 cũ.")
-    };
+    let phone_failed = send_phone_prompt && last_phone_sync_error().is_some();
+    if phone_failed {
+        if let Some(issue) = v2_issue {
+            warnings.push(issue.into());
+        }
+    }
+    let cancelled = PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
+    let label = sync_outcome_label(added, cancelled, phone_failed || !warnings.is_empty());
+    crate::logger::log_sync(&format!(
+        "S2 END added_estimate={added} active_threads={active_threads} phone_failed={phone_failed} cancelled={cancelled} warnings={}",
+        warnings.len()
+    ));
+    let final_msg = format!(
+        "{label}: {added} tin mới (tổng hợp, chưa tách nguồn), {active_threads} hội thoại có tin nhắn."
+    );
     on_progress(1.0, final_msg);
     Ok(PhoneSyncReport {
         added,
@@ -3161,4 +3182,22 @@ pub(crate) async fn import_sync_v2_messages_inner(
     // không còn file temp sync_v2_*.bin/json của helper JS.
 
     Ok(imported)
+}
+
+#[cfg(test)]
+mod s2_sync_diagnostic_tests {
+    use super::sync_outcome_label;
+
+    #[test]
+    fn s2_zero_is_not_success() {
+        assert_eq!(sync_outcome_label(0, false, false), "Không có tin nhắn mới");
+        assert_eq!(sync_outcome_label(0, false, true), "Đồng bộ chưa đầy đủ");
+    }
+
+    #[test]
+    fn s2_partial_and_cancelled_take_precedence() {
+        assert_eq!(sync_outcome_label(10, false, true), "Đồng bộ chưa đầy đủ");
+        assert_eq!(sync_outcome_label(10, true, true), "Đã dừng");
+        assert_eq!(sync_outcome_label(10, false, false), "Kết thúc yêu cầu");
+    }
 }
