@@ -3994,7 +3994,10 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
-                GuiEvent::ThreadsUpdated(updates) | GuiEvent::LiveThreadsUpdated(updates) => {
+                GuiEvent::ThreadsUpdated(mut updates) | GuiEvent::LiveThreadsUpdated(mut updates) => {
+                    for thread in &mut updates {
+                        crate::text_normalize::normalize_thread_text(thread);
+                    }
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
                     if !parked {

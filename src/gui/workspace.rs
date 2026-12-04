@@ -9345,7 +9345,8 @@ impl ZaloGuiApp {
                                             .drain(..)
                                             .map(|a| a.path)
                                             .collect();
-                                        let cap = self.input_message.trim().to_string();
+                                        let mut cap = self.input_message.trim().to_string();
+                                        crate::text_normalize::nfc_in_place(&mut cap);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -9360,7 +9361,8 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
-                                        let text = self.input_message.trim().to_string();
+                                        let mut text = self.input_message.trim().to_string();
+                                        crate::text_normalize::nfc_in_place(&mut text);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;

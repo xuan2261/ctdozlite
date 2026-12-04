@@ -27,6 +27,8 @@ pub mod session;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
 pub mod socket;
+/// NFC normalisation of display and composer text (egui does not shape combining marks).
+pub mod text_normalize;
 pub mod storage_manager;
 pub mod store;
 pub mod group_llm;
