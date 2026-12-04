@@ -97,10 +97,9 @@ fn oldest_msg_id_skips_zero_and_synthetic_ids() {
 }
 
 #[test]
-fn hydrate_single_thread_returns_raw_rows_before_ram_dedup() {
+fn hydrate_single_thread_preserves_distinct_ids_and_raw_row_count() {
     let mut store = MessageStore::open(":memory:").unwrap();
-    // Target thread has 3 raw SQLite rows where two share identical text within 5 seconds,
-    // so RAM dedup collapses them into 2 messages while raw_rows remains 3.
+    // Distinct IDs must survive even when text and timestamps are close.
     store
         .upsert_message(&sample_stored_msg("t_target", "1001", "hello", 10_000))
         .unwrap();
@@ -121,8 +120,13 @@ fn hydrate_single_thread_returns_raw_rows_before_ram_dedup() {
     };
     let raw_rows = store.hydrate_single_thread(&mut target, 50).unwrap();
     assert_eq!(raw_rows, 3); // (INV-4)
-    assert_eq!(target.messages.len(), 2);
+    assert_eq!(target.messages.len(), 3);
     assert!(target.messages.iter().all(|m| m.text != "other msg"));
+    assert_eq!(store.hydrate_single_thread(&mut target, 50).unwrap(), 3);
+    assert_eq!(target.messages.len(), 3);
+    for id in ["1001", "1002", "1003"] {
+        assert_eq!(target.messages.iter().filter(|m| m.id == id).count(), 1);
+    }
 }
 
 #[test]
@@ -297,4 +301,24 @@ fn history_persist_preserves_stored_vanish_and_read_point() {
     );
     assert_eq!(reloaded.unread.last_seen_id.as_deref(), Some("999999"));
     assert_eq!(reloaded.messages.len(), 1);
+}
+
+#[test]
+fn conflicting_thread_id_cannot_overwrite_existing_message() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    let original = sample_stored_msg("thread-a", "shared-id", "original", 1000);
+    assert!(store.upsert_message(&original).unwrap());
+    let mut other = sample_stored_msg("thread-b", "shared-id", "different", 2000);
+    other.raw_json = "{}".into();
+    assert!(!store.upsert_message(&other).unwrap());
+    other.msg_type = "chat.undo".into();
+    assert!(!store.upsert_message(&other).unwrap());
+    other.msg_type = "chat.text".into();
+    other.text = zalo_rust::chat::VANISH_EXPIRED_TEXT.into();
+    other.raw_json.clear();
+    assert!(!store.upsert_message(&other).unwrap());
+    let rows = store.messages_for("thread-a", 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "original");
+    assert!(store.messages_for("thread-b", 10).unwrap().is_empty());
 }
