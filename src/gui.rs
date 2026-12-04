@@ -1999,6 +1999,10 @@ pub struct ZaloGuiApp {
     dismissed_link_preview_for: String,
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
+    /// When each `friend_status_map` entry was last confirmed (drives the re-check interval).
+    friend_status_checked_at: HashMap<String, std::time::Instant>,
+    /// Friend-accept notice message ids that already triggered a status re-check.
+    friend_notice_handled: HashSet<String>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
     fetching_group_members: HashSet<String>,
     group_member_search: String,
@@ -2462,6 +2466,8 @@ impl ZaloGuiApp {
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
+            friend_status_checked_at: HashMap::new(),
+            friend_notice_handled: HashSet::new(),
             group_members_map: HashMap::new(),
             fetching_group_members: HashSet::new(),
             group_member_search: String::new(),
@@ -3998,6 +4004,7 @@ impl ZaloGuiApp {
                     for thread in &mut updates {
                         crate::text_normalize::normalize_thread_text(thread);
                     }
+                    self.recheck_friend_status_on_accept_notice(&updates);
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
                     if !parked {
@@ -5435,14 +5442,9 @@ impl ZaloGuiApp {
                         }
                         self.friend_status_map.remove(&user_id);
                     } else {
-                        self.friend_status_map.insert(user_id.clone(), status);
+                        self.set_friend_status(&user_id, status);
                         if let Some(onl) = online {
                             self.user_online_map.insert(user_id.clone(), onl);
-                        }
-                        if let Some(ref mut prof) = self.phone_lookup_result {
-                            if prof.user_id == user_id {
-                                prof.friendship = status;
-                            }
                         }
                     }
                 }
@@ -5451,8 +5453,7 @@ impl ZaloGuiApp {
                     self.phone_lookup_error = None;
                     self.phone_modal_open = true;
                     self.show_toast(format!("Đã tìm thấy tài khoản: {}", res.display_name));
-                    self.friend_status_map
-                        .insert(res.user_id.clone(), res.friendship);
+                    self.set_friend_status(&res.user_id, res.friendship);
                     self.phone_lookup_result = Some(res);
                 }
                 GuiEvent::PhoneLookupFailed(err) => {
@@ -7779,6 +7780,50 @@ impl ZaloGuiApp {
             let _ = tx.send(WorkerCmd::SwitchAccount {
                 target_uin: prev_uin,
             });
+        }
+    }
+
+    /// Single writer for a user's friendship status: keeps the header map, the phone-lookup
+    /// card and the re-check timestamp in step.
+    fn set_friend_status(&mut self, user_id: &str, status: crate::chat::FriendshipStatus) {
+        self.friend_status_map.insert(user_id.to_string(), status);
+        self.friend_status_checked_at
+            .insert(user_id.to_string(), std::time::Instant::now());
+        if let Some(prof) = self.phone_lookup_result.as_mut() {
+            if prof.user_id == user_id {
+                prof.friendship = status;
+            }
+        }
+    }
+
+    /// Asks the worker for a fresh status unless a check for this user is already in flight.
+    fn request_friend_status_check(&mut self, user_id: &str) {
+        if !self.checking_friend_status.insert(user_id.to_string()) {
+            return;
+        }
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::CheckFriendStatus {
+                user_id: user_id.to_string(),
+            });
+        }
+    }
+
+    /// Re-checks a direct conversation when an incoming batch carries a friend-accept notice.
+    fn recheck_friend_status_on_accept_notice(&mut self, updates: &[Thread]) {
+        let mut to_check: Vec<String> = Vec::new();
+        for thread in updates.iter().filter(|t| !t.is_group) {
+            for msg in &thread.messages {
+                if crate::friend_status::is_friend_accept_notice(&msg.text)
+                    && self.friend_notice_handled.insert(msg.id.clone())
+                    && self.friend_status_map.get(&thread.id)
+                        != Some(&crate::chat::FriendshipStatus::Friend)
+                {
+                    to_check.push(thread.id.clone());
+                }
+            }
+        }
+        for uid in to_check {
+            self.request_friend_status_check(&uid);
         }
     }
 

@@ -5639,14 +5639,14 @@ impl ZaloGuiApp {
                         && !is_cloud_thread
                         && !is_system_thread
                         && !is_self_thread
-                        && !self.friend_status_map.contains_key(&thread_id)
-                        && self.checking_friend_status.insert(thread_id.clone())
+                        && crate::friend_status::needs_refresh(
+                            self.friend_status_map.get(&thread_id).copied(),
+                            self.friend_status_checked_at
+                                .get(&thread_id)
+                                .map(|at| at.elapsed()),
+                        )
                     {
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::CheckFriendStatus {
-                                user_id: thread_id.clone(),
-                            });
-                        }
+                        self.request_friend_status_check(&thread_id);
                     }
                     if is_group
                         && !self.group_members_map.contains_key(&thread_id)
