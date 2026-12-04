@@ -28,6 +28,10 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 }
 
 fn main() -> Result<()> {
+    let full_args: Vec<String> = std::env::args().collect();
+    if ctdozlite_native_video_capture::run_helper_if_requested(&full_args)? {
+        return Ok(());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));

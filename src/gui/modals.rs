@@ -1177,7 +1177,6 @@ impl ZaloGuiApp {
 
                                 ui.add_space(6.0);
 
-                                // Quick Reply bar right inside the corner popup
                                 ui.horizontal(|ui| {
                                     let input_w = (ui.available_width() - 58.0).max(160.0);
                                     let te_resp = ui.add_sized(
@@ -2847,7 +2846,6 @@ impl ZaloGuiApp {
                                             let zalo_blue = Color32::from_rgb(37, 115, 255);
                                             let other_cyan = Color32::from_rgb(18, 184, 236);
 
-                                            // Header: Dữ liệu Zalo + Big Total Size
                                             ui.label(
                                                 RichText::new("Dữ liệu Zalo")
                                                     .color(pal.text_primary)
@@ -3041,7 +3039,6 @@ impl ZaloGuiApp {
                                                     })
                                                     .collect();
                                                 painter.add(egui::Shape::line(pts_top, stroke));
-                                                // Left & right walls
                                                 painter.line_segment(
                                                     [
                                                         Pos2::new(center.x - rx, top_y),
@@ -3056,7 +3053,6 @@ impl ZaloGuiApp {
                                                     ],
                                                     stroke,
                                                 );
-                                                // Mid & bottom front arcs
                                                 for y in [center.y, bot_y] {
                                                     let arc: Vec<Pos2> = (0..=12)
                                                         .map(|i| {
@@ -6721,7 +6717,6 @@ impl ZaloGuiApp {
                         .color(pal.text_secondary),
                 );
                 ui.add_space(6.0);
-                // Thêm folder mới.
                 ui.horizontal(|ui| {
                     // Dùng buffer cục bộ qua egui memory để giữ text giữa các frame.
                     let mut name = ui
@@ -6793,7 +6788,6 @@ impl ZaloGuiApp {
                                     );
                                 });
                                 ui.add_space(2.0);
-                                // Rule editors.
                                 let mut fo = f.clone();
                                 let mut fo_changed = false;
                                 ui.horizontal(|ui| {
@@ -8912,6 +8906,7 @@ impl ZaloGuiApp {
                     partner_name: call.partner_name.clone(),
                     partner_avatar: None,
                     is_video: call.is_video,
+                    cam_enabled: call.cam_enabled,
                     is_group: call.is_group,
                 });
             }
@@ -10643,7 +10638,6 @@ impl ZaloGuiApp {
                 }
 
                 if gallery_len > 1 {
-                    // Counter pill (top centre).
                     let counter = format!("{} / {}", viewer.gallery_index + 1, gallery_len);
                     let pill = Rect::from_center_size(
                         Pos2::new(bg_rect.center().x, bg_rect.top() + 26.0),
@@ -10818,7 +10812,6 @@ impl ZaloGuiApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                                // Close button (30x28, Atom One Dark style)
                                 let (close_r, close_resp) =
                                     ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
                                 ui.painter().rect_filled(
@@ -11272,7 +11265,6 @@ impl ZaloGuiApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                                // Close button [Esc]
                                 let close_dock_btn = egui::Button::new(
                                     RichText::new("✕ Đóng")
                                         .size(11.8)
@@ -11395,7 +11387,6 @@ impl ZaloGuiApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                                // Close button [X]
                                 let (close_r, close_resp) =
                                     ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
                                 ui.painter().rect_filled(
@@ -12519,7 +12510,6 @@ impl ZaloGuiApp {
                     });
             });
 
-        // Main Central Panel — Social Timeline Stream
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
             .show(ctx, |ui| {

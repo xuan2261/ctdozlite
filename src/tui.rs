@@ -915,7 +915,6 @@ impl<'a> TuiApp<'a> {
     }
 
     fn save_threads_cache_prod(&self) {
-        #[cfg(not(test))]
         chat::save_threads_cache(&self.threads);
     }
 
@@ -923,13 +922,10 @@ impl<'a> TuiApp<'a> {
         if let Some(ref mut st) = self.store {
             let _ = crate::store::persist_threads(st, threads);
         } else {
-            #[cfg(not(test))]
             if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
                 let _ = crate::store::persist_threads(&mut st, threads);
                 self.store = Some(st);
             }
-            #[cfg(test)]
-            let _ = threads;
         }
     }
 
@@ -950,18 +946,15 @@ impl<'a> TuiApp<'a> {
     }
 
     fn persist_async(&self) {
-        #[cfg(not(test))]
-        {
-            let snapshot = self.threads.clone();
-            tokio::spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
-                        let _ = crate::store::persist_threads(&mut st, &snapshot);
-                    }
-                })
-                .await;
-            });
-        }
+        let snapshot = self.threads.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
+                    let _ = crate::store::persist_threads(&mut st, &snapshot);
+                }
+            })
+            .await;
+        });
     }
 
     fn spawn_poll(&mut self) {

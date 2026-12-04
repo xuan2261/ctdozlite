@@ -751,6 +751,10 @@ pub enum GuiEvent {
         key: String,
         image: egui::ColorImage,
     },
+    /// Wake the GUI to drain the latest call video frames.
+    VideoFramesReady(std::sync::Arc<VideoFrameMailbox>),
+    /// Camera capture failed for a call's video generation.
+    CallCameraFailed { generation: u64, error: String },
     StickerImageFailed {
         key: String,
         permanent: bool,
@@ -1611,11 +1615,141 @@ const CHAT_RENDER_STEP: usize = 150;
 pub struct GuiTx {
     tx: Sender<GuiEvent>,
     ctx: egui::Context,
+    video_frames: std::sync::Arc<VideoFrameMailbox>,
 }
+
+/// Bounded latest-frame storage shared by video producers and the GUI.
+#[derive(Default)]
+pub struct VideoFrameMailbox {
+    state: std::sync::Mutex<VideoFrameState>,
+}
+
+#[derive(Default)]
+struct VideoFrameState {
+    generation: u64,
+    active: bool,
+    notification_pending: bool,
+    clear_textures: bool,
+    frames: HashMap<String, egui::ColorImage>,
+    removed: HashSet<String>,
+}
+
+fn is_call_video_key(key: &str) -> bool {
+    matches!(
+        key,
+        "call_local_video"
+            | "call_remote_video"
+            | "call_remote_video_1"
+            | "call_remote_video_2"
+            | "call_remote_video_3"
+            | "call_remote_video_4"
+            | "call_remote_video_5"
+    )
+}
+
+#[path = "../tests/support/gui_video_mailbox.rs"]
+mod video_mailbox_tests;
 
 impl GuiTx {
     pub fn new(tx: Sender<GuiEvent>, ctx: egui::Context) -> Self {
-        Self { tx, ctx }
+        Self {
+            tx,
+            ctx,
+            video_frames: Default::default(),
+        }
+    }
+
+    /// Starts a new call's frame lifetime.
+    pub(crate) fn begin_video_generation(&self) -> u64 {
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.active = true;
+        state.frames.clear();
+        state.removed.clear();
+        state.clear_textures = true;
+        let generation = state.generation;
+        self.notify_video_frames(&mut state);
+        generation
+    }
+
+    /// Replaces the latest frame for an active call.
+    pub(crate) fn send_video_frame(
+        &self,
+        generation: u64,
+        key: &str,
+        image: egui::ColorImage,
+    ) -> bool {
+        if !is_call_video_key(key) {
+            return false;
+        }
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !state.active || generation != state.generation {
+            return false;
+        }
+        state.removed.remove(key);
+        state.frames.insert(key.to_owned(), image);
+        self.notify_video_frames(&mut state)
+    }
+
+    /// Removes an active call's video texture.
+    pub(crate) fn clear_video_frame(&self, generation: u64, key: &str) -> bool {
+        if !is_call_video_key(key) {
+            return false;
+        }
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !state.active || generation != state.generation {
+            return false;
+        }
+        state.frames.remove(key);
+        state.removed.insert(key.to_owned());
+        self.notify_video_frames(&mut state)
+    }
+
+    /// Ends a call's frame lifetime without affecting a newer call.
+    pub(crate) fn end_video_generation(&self, generation: u64) {
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !state.active || generation != state.generation {
+            return;
+        }
+        state.active = false;
+        state.frames.clear();
+        state.removed.clear();
+        state.clear_textures = true;
+        self.notify_video_frames(&mut state);
+    }
+
+    fn notify_video_frames(&self, state: &mut VideoFrameState) -> bool {
+        if state.notification_pending {
+            return true;
+        }
+        if self
+            .tx
+            .send(GuiEvent::VideoFramesReady(self.video_frames.clone()))
+            .is_err()
+        {
+            state.frames.clear();
+            state.removed.clear();
+            return false;
+        }
+        state.notification_pending = true;
+        self.ctx.request_repaint();
+        true
     }
 
     /// Same contract as `Sender::send` (callers already `let _ =` it), plus the wake-up.
@@ -2212,6 +2346,7 @@ pub struct ZaloGuiApp {
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
     event_rx: Receiver<GuiEvent>,
+    video_frames: std::sync::Arc<VideoFrameMailbox>,
     #[allow(dead_code)]
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
@@ -2338,6 +2473,7 @@ impl ZaloGuiApp {
         );
 
         let (tx, rx) = channel();
+        let gui_tx = GuiTx::new(tx.clone(), cc.egui_ctx.clone());
 
         // A session the server already refused is not "logged in": jump straight to the
         // login prompt instead of re-testing it (#21).
@@ -2650,6 +2786,7 @@ impl ZaloGuiApp {
             #[cfg(target_os = "linux")]
             tray: tray::spawn(cc.egui_ctx.clone()),
             event_rx: rx,
+            video_frames: gui_tx.video_frames.clone(),
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             quote_jump: None,
@@ -2697,10 +2834,6 @@ impl ZaloGuiApp {
         }
 
         app.publish_known_threads();
-        let gui_tx = GuiTx {
-            tx,
-            ctx: cc.egui_ctx.clone(),
-        };
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
@@ -3017,15 +3150,12 @@ pub(super) fn clear_call_video_textures<T>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CameraReadiness {
     Ready,
-    MissingFfmpeg,
     NoCameraDevice,
 }
 
-/// Evaluates whether local camera capture is ready given FFmpeg availability and camera list.
-pub(super) fn evaluate_camera_readiness(ffmpeg_ok: bool, cams: &[String]) -> CameraReadiness {
-    if !ffmpeg_ok {
-        CameraReadiness::MissingFfmpeg
-    } else if cams.is_empty() {
+/// Evaluates camera readiness from the cached devices and ongoing scan.
+pub(super) fn evaluate_camera_readiness(cams: &[String], scanning: bool) -> CameraReadiness {
+    if cams.is_empty() && !scanning {
         CameraReadiness::NoCameraDevice
     } else {
         CameraReadiness::Ready
@@ -3050,11 +3180,10 @@ pub(super) fn next_camera_toggle_state(
 /// Computes initial `cam_enabled` for an incoming call without blocking the UI event loop.
 pub(super) fn incoming_initial_cam_enabled(
     is_video: bool,
-    ffmpeg_ok: bool,
     cams: &[String],
     scanning: bool,
 ) -> bool {
-    is_video && ffmpeg_ok && (scanning || !cams.is_empty())
+    is_video && (scanning || !cams.is_empty())
 }
 
 /// Formats the call toolbar camera label without masking an empty camera list as an active default.
@@ -3208,21 +3337,10 @@ fn push_thread_chat_notification(
 }
 
 impl ZaloGuiApp {
-    /// Checks FFmpeg availability and discovered camera devices, displaying a distinct toast
-    /// when FFmpeg is absent versus when no local camera device is detected.
+    /// Checks cached camera devices without blocking the UI thread.
     pub(super) fn probe_local_camera_readiness(&mut self, call_start: bool) -> CameraReadiness {
-        let ff_ok = crate::media::is_ffmpeg_available();
-        if !ff_ok {
-            let msg = if call_start {
-                "⚠️ Không tìm thấy ffmpeg để bật Camera (cài bằng: winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
-            } else {
-                "⚠️ Cần cài đặt ffmpeg để bật Camera (winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
-            };
-            self.show_toast(msg);
-            return CameraReadiness::MissingFfmpeg;
-        }
-        let (_, cams) = crate::media::list_media_devices(false);
-        let readiness = evaluate_camera_readiness(true, &cams);
+        let (_, cams, scanning) = crate::media::list_media_devices_nonblocking(false);
+        let readiness = evaluate_camera_readiness(&cams, scanning);
         if readiness == CameraReadiness::NoCameraDevice {
             let _ = crate::media::list_media_devices_nonblocking(true);
             let msg = if call_start {
@@ -3265,6 +3383,7 @@ impl ZaloGuiApp {
                 partner_name,
                 partner_avatar: None,
                 is_video,
+                cam_enabled: can_cam,
                 is_group,
             });
         }
@@ -5402,6 +5521,36 @@ impl ZaloGuiApp {
                     }
                     ctx.request_repaint();
                 }
+                GuiEvent::VideoFramesReady(mailbox) => {
+                    let (clear, frames, removed) = {
+                        let mut state = mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.notification_pending = false;
+                        (
+                            std::mem::take(&mut state.clear_textures),
+                            std::mem::take(&mut state.frames),
+                            std::mem::take(&mut state.removed),
+                        )
+                    };
+                    if clear {
+                        clear_call_video_textures(
+                            &mut self.sticker_textures,
+                            &mut self.texture_lru,
+                            &mut self.last_frame_textures,
+                            true,
+                        );
+                    }
+                    for key in removed {
+                        remove_cached_texture(
+                            &mut self.sticker_textures,
+                            &mut self.texture_lru,
+                            &mut self.last_frame_textures,
+                            &key,
+                        );
+                    }
+                    for (key, image) in frames {
+                        self.upload_decoded_texture(ctx, key, image);
+                    }
+                }
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
@@ -5640,6 +5789,23 @@ impl ZaloGuiApp {
                     }
                     self.status_msg = format!("Không gửi được: {error}");
                 }
+                GuiEvent::CallCameraFailed { generation, error } => {
+                    let current = self.video_frames.state.lock().map(|state| {
+                        state.active && state.generation == generation
+                    }).unwrap_or(false);
+                    if current {
+                        if let Some(call) = self.active_call.as_mut() {
+                            call.cam_enabled = false;
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::SetCallMediaState {
+                                    is_on_mic: !call.mic_muted,
+                                    is_on_cam: false,
+                                });
+                            }
+                        }
+                        self.status_msg = format!("Không thể bật camera: {error}");
+                    }
+                }
                 GuiEvent::CallStateChanged(state) => {
                     if state == "free" {
                         // Keep modal open if there is a rejection reason so the user can read it
@@ -5705,10 +5871,10 @@ impl ZaloGuiApp {
                         .unwrap_or(caller_name);
                     self.status_msg =
                         incoming_call_status_text(self.app_locked, &resolved_name, is_video);
-                    let cam_enabled = if is_video && crate::media::is_ffmpeg_available() {
+                    let cam_enabled = if is_video {
                         let (_, cams, scanning) =
                             crate::media::list_media_devices_nonblocking(false);
-                        incoming_initial_cam_enabled(true, true, &cams, scanning)
+                        incoming_initial_cam_enabled(true, &cams, scanning)
                     } else {
                         false
                     };

@@ -88,7 +88,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config \
+          sudo apt-get install -y build-essential cmake pkg-config nasm \
             libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
             libgtk-3-dev
@@ -113,7 +113,7 @@ jobs:
       - name: Install build & packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config \
+          sudo apt-get install -y build-essential cmake pkg-config nasm \
             libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
             libgtk-3-dev rpm file desktop-file-utils libfuse2
@@ -230,7 +230,7 @@ jobs:
         run: |
           sed -i '/bullseye-security/d' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
           apt-get update
-          apt-get install -y --no-upgrade build-essential cmake pkg-config \
+          apt-get install -y --no-upgrade build-essential cmake pkg-config nasm libclang1-11 \
             libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
             libgtk-3-dev
@@ -328,6 +328,7 @@ jobs:
       - name: Ensure CMake is available (without Homebrew dynamic libopus)
         run: |
           command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v nasm >/dev/null 2>&1 || brew install nasm
           cmake --version
       - name: Run test suite
         run: |
