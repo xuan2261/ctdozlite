@@ -314,6 +314,10 @@ where
     sync_phone_messages_opts(s, poll_state, threads, true, on_progress).await
 }
 
+fn scoped_mobile_count(send_phone_prompt: bool, counter: usize) -> usize {
+    if send_phone_prompt { counter } else { 0 }
+}
+
 pub(crate) fn sync_outcome_label(added: usize, cancelled: bool, partial: bool) -> &'static str {
     if cancelled {
         "Đã dừng"
@@ -958,8 +962,14 @@ where
     chat::deduplicate_threads(threads, None);
     chat::save_threads_cache_for(&uin_str, threads);
     let after_total: usize = threads.iter().map(|t| t.messages.len()).sum();
-    let mobile_added = sync_v2_imported_count();
-    let added = (db_added + mobile_added).max(after_total.saturating_sub(before_total));
+    // A Cloud/group-only operation must not reuse the previous mobile counter.
+    let mobile_added = scoped_mobile_count(send_phone_prompt, sync_v2_imported_count());
+    let cache_delta = after_total.saturating_sub(before_total);
+    let added = (db_added + mobile_added).max(cache_delta);
+    // These are separate observed counters, not a disjoint per-source total.
+    crate::logger::log_sync(&format!(
+        "S3 COUNTS phone_requested={send_phone_prompt} persisted_delta={db_added} mobile_counter={mobile_added} cache_delta={cache_delta}"
+    ));
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
     let phone_failed = send_phone_prompt && last_phone_sync_error().is_some();
     if phone_failed {
@@ -3199,5 +3209,16 @@ mod s2_sync_diagnostic_tests {
         assert_eq!(sync_outcome_label(10, false, true), "Đồng bộ chưa đầy đủ");
         assert_eq!(sync_outcome_label(10, true, true), "Đã dừng");
         assert_eq!(sync_outcome_label(10, false, false), "Kết thúc yêu cầu");
+    }
+}
+
+#[cfg(test)]
+mod s3_counter_regression {
+    use super::scoped_mobile_count;
+    #[test]
+    fn s3_cloud_only_ignores_stale_mobile_counter() {
+        assert_eq!(scoped_mobile_count(false, 1992), 0);
+        assert_eq!(scoped_mobile_count(true, 6), 6);
+        assert_eq!(scoped_mobile_count(true, 0), 0);
     }
 }
