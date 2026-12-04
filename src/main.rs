@@ -79,6 +79,10 @@ fn main() -> Result<()> {
             }
         });
     }
+    #[cfg(windows)]
+    if data_dir::set_persistent_directory(&args)? {
+        return Ok(());
+    }
     let data_path = data_dir::initialize(&args)?;
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
@@ -322,11 +326,10 @@ fn main() -> Result<()> {
             anyhow::bail!("--tg-bridge yêu cầu --tg-map \"<tg_chat>[/topic]:<zalo_tid>[,...]\"");
         }
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
-        let data_dir = data_dir::initialize(&args)?;
         return run_async(tg_bridge::run_bridge_loop_full(
             s,
             db,
-            data_dir,
+            data_path,
             tg_quota_gb * 1024 * 1024 * 1024,
             map,
             tg_owner,

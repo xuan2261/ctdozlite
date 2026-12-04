@@ -35,6 +35,98 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_failed_default_profile_switches_to_saved_fallback() {
+    let fixture = Fixture::new();
+    let old = fixture.0.join("old");
+    let local = fixture.0.join("local");
+    let config = local.join("ctdozlite");
+    std::fs::create_dir_all(old.join("profiles")).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(old.join("profiles").join("test"), b"path collision").unwrap();
+    std::fs::write(
+        config.join("storage.json"),
+        br#"{"directory":null,"remember_copy":false}"#,
+    )
+    .unwrap();
+
+    let fallback = local
+        .join("Programs")
+        .join("ctdozlite")
+        .join("profiles")
+        .join("test");
+    for cwd in [&old, &fixture.0] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ctdozlite"))
+            .env("LOCALAPPDATA", &local)
+            .current_dir(cwd)
+            .args(["--profile", "test", "--print-data-dir"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
+            fallback
+        );
+    }
+    assert!(fallback.is_dir());
+    assert!(old.join("profiles").join("test").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_saved_directory_survives_cwd_changes_and_explicit_override() {
+    let fixture = Fixture::new();
+    let local = fixture.0.join("local");
+    let other = fixture.0.join("other");
+    let saved = fixture.0.join("saved");
+    let override_path = fixture.0.join("override");
+    std::fs::create_dir(&other).unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctdozlite"));
+        cmd.env("LOCALAPPDATA", &local);
+        cmd
+    };
+    let run = |mut cmd: Command| {
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+
+    let mut cmd = command();
+    cmd.current_dir(&fixture.0)
+        .args(["--set-data-dir", "saved"]);
+    run(cmd);
+    let mut cmd = command();
+    cmd.current_dir(&other)
+        .args(["--profile", "test", "--print-data-dir"]);
+    assert_eq!(PathBuf::from(run(cmd)), saved.join("profiles").join("test"));
+    let mut cmd = command();
+    cmd.args([
+        "--data-dir",
+        override_path.to_str().unwrap(),
+        "--print-data-dir",
+    ]);
+    assert_eq!(PathBuf::from(run(cmd)), override_path);
+    let mut cmd = command();
+    cmd.current_dir(&other).args(["--print-data-dir"]);
+    assert_eq!(PathBuf::from(run(cmd)), saved);
+    let mut cmd = command();
+    cmd.arg("--reset-data-dir");
+    run(cmd);
+    let mut cmd = command();
+    cmd.current_dir(&other).arg("--print-data-dir");
+    assert_eq!(PathBuf::from(run(cmd)), other);
+}
+
 #[test]
 fn explicit_storage_is_stable_and_invalid_directory_fails_before_network() {
     let fixture = Fixture::new();

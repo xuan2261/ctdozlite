@@ -9,6 +9,8 @@ Tài liệu tóm tắt các tùy chọn dòng lệnh, thao tác trên giao diệ
 | Tham số | Ý nghĩa | Ví dụ |
 |---|---|---|
 | `--data-dir <PATH>` | Chọn thư mục lưu phiên, cache, log và cơ sở dữ liệu; đường dẫn tương đối tính từ thư mục khởi chạy. | `ctdozlite --data-dir ./local-data --gui` |
+| `--set-data-dir <PATH>` | Windows: kiểm tra và lưu thư mục dữ liệu cho những lần chạy sau. Không chuyển dữ liệu. | `ctdozlite --set-data-dir "D:\ZaloData"` |
+| `--reset-data-dir` | Windows: bỏ đường dẫn đã lưu để thử lại thư mục mặc định. Giữ lựa chọn sao chép đã ghi nhớ. | `ctdozlite --reset-data-dir` |
 | `--profile <TÊN>` | Chạy hồ sơ dữ liệu riêng trong thư mục con `profiles/<tên>`. | `ctdozlite --profile work --gui` |
 | `--print-data-dir` | Chuẩn bị và in thư mục dữ liệu rồi thoát, không mở giao diện hay kết nối mạng. | `ctdozlite --print-data-dir` |
 | `--gui` | Chạy chế độ giao diện đồ họa (mặc định nếu không truyền tham số). | `ctdozlite --gui` |
@@ -36,6 +38,10 @@ Thư mục dữ liệu mặc định (phiên đăng nhập, lịch sử tin nh�
 Vì vậy mở app từ menu ứng dụng hay từ terminal ở bất kỳ thư mục nào đều dùng chung một bộ dữ liệu. `--profile <tên>` dùng thư mục con `profiles/<tên>`. `--data-dir` ghi đè mọi lựa chọn trên. Thư mục mặc định trên macOS/Linux và thư mục chỉ định bằng `--data-dir` có quyền `0700` trên Unix. Nếu thư mục không ghi được, chương trình báo lỗi trước khi mở dữ liệu.
 
 **Chuyển dữ liệu cũ trên Linux:** trước đây bản Linux lưu dữ liệu vào thư mục làm việc (thường là `~` khi mở từ menu). Lần đầu chạy bản mới, nếu thư mục mặc định còn trống, chương trình tự **sao chép** dữ liệu cũ từ thư mục làm việc hoặc `~` (chọn nơi dùng gần nhất) sang thư mục mới. Chỉ các tệp dữ liệu của app được sao chép (`session*.json`, `zalo_history.db`, `accounts/`, `app_settings.json`, `stickers_cache/`, …); log và tệp khác không bị đụng tới. Bản gốc được giữ nguyên, có thể tự xóa sau khi kiểm tra. Không sao chép khi đã dùng `--data-dir`.
+
+**Thư mục dự phòng trên Windows:** nếu không ghi được vào thư mục làm việc (ví dụ thư mục cài đặt trong `Program Files`), app dùng `%LOCALAPPDATA%\Programs\ctdozlite`. Khi phát hiện dữ liệu cũ, app hỏi bạn muốn sao chép hay bắt đầu mới. Đóng các phiên ctdozlite đang dùng dữ liệu cũ trước khi sao chép. Tùy chọn **Không hỏi lại** ghi nhớ lựa chọn cho lần dùng thư mục dự phòng tiếp theo. App giữ nguyên dữ liệu gốc và dừng nếu không thể sao chép an toàn.
+
+Đường dẫn dự phòng được lưu trong `%LOCALAPPDATA%\ctdozlite\storage.json`. Dùng `--set-data-dir` để đổi đường dẫn lâu dài hoặc `--data-dir` để ghi đè cho một lần chạy. Nếu cần chọn cách xử lý dữ liệu cũ, hãy mở giao diện hoặc dùng TUI tương tác. `--print-data-dir` không mở hộp thoại.
 
 `--version` không chuẩn bị thư mục dữ liệu. Có thể dùng `--data-dir` để chọn lại thư mục đã có dữ liệu.
 
