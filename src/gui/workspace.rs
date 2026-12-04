@@ -8677,6 +8677,17 @@ impl ZaloGuiApp {
                                 });
                             }
 
+                            // The mention popup claims Tab/arrows/Esc before the TextEdit is added;
+                            // afterwards the editor has already inserted `\t` or moved the caret.
+                            let mention_nav = if !mention_candidates.is_empty()
+                                && composer_has_focus
+                                && !is_ime_busy
+                            {
+                                ui.input_mut(crate::mention_keys::consume_mention_nav_keys)
+                            } else {
+                                crate::mention_keys::MentionNavKeys::default()
+                            };
+
                             // Row 1: Zalo PC Icon Toolbar Strip (never crowds the text box)
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -9026,6 +9037,9 @@ impl ZaloGuiApp {
                                                     egui::TextEdit::multiline(&mut self.input_message)
                                                         .id(composer_id)
                                                         .desired_rows(1)
+                                                        // Keep focus on Tab while the mention popup is open (egui otherwise
+                                                        // turns Tab into focus traversal before we can read it).
+                                                        .lock_focus(!mention_candidates.is_empty())
                                                         .frame(false)
                                                         .hint_text(hint_str)
                                                         .margin(Margin::symmetric(4.0, 9.0))
@@ -9054,6 +9068,7 @@ impl ZaloGuiApp {
                                                                     )
                                                                     .id(composer_id)
                                                                     .desired_rows(vis_lines)
+                                                                    .lock_focus(!mention_candidates.is_empty())
                                                                     .frame(false)
                                                                     .hint_text(hint_str)
                                                                     .margin(Margin::symmetric(
@@ -9239,17 +9254,17 @@ impl ZaloGuiApp {
                                         if self.composer_mention_selected >= len {
                                             self.composer_mention_selected = 0;
                                         }
-                                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                        if mention_nav.up {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + len - 1) % len;
-                                        } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                        } else if mention_nav.down {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + 1) % len;
-                                        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                        } else if mention_nav.escape {
                                             if let Some((_, ref q)) = active_mention_info {
                                                 self.dismissed_mention_suggest_for = q.clone();
                                             }
-                                        } else if ui.input(|i| i.key_pressed(Key::Tab))
+                                        } else if mention_nav.tab
                                             || (send_via_enter
                                                 && !is_ime_busy
                                                 && (response.has_focus() || response.lost_focus()))
