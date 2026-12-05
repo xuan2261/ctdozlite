@@ -14,6 +14,8 @@ pub mod feed;
 pub mod friend_status;
 pub mod gui;
 pub mod history_sync;
+/// Resilient streaming download, decryption, unpacking, and non-destructive import for Mobile Sync V1 containers.
+pub mod mobile_sync_v1;
 /// Plaintext JSON/JSONL intermediate history import adapter.
 pub mod jsonl_import;
 pub mod logger;

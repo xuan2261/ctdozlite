@@ -1580,6 +1580,28 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Execute `f` inside an explicit SQLite `BEGIN IMMEDIATE` transaction, committing on `Ok`
+    /// and rolling back on `Err` so bulk mobile sync imports do not fsync per row.
+    ///
+    /// # Errors
+    /// Returns any error from beginning, executing, or committing the transaction.
+    pub fn in_transaction<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(val) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
     /// Delete a message from local SQLite store when user selects "Xóa chỉ ở phía tôi".
     ///
     /// Scopes deletion by `thread_id` whenever present and never falls through from a

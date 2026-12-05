@@ -43,7 +43,7 @@ impl Drop for PhoneSyncV1Request {
 async fn persist_thread_snapshot(db_path: &str, snapshot: Thread) -> Result<usize> {
     let acc_db = db_path.to_string();
     tokio::task::spawn_blocking(move || {
-        let n = store::persist_threads(
+        let n = store::persist_received_messages(
             &mut MessageStore::open(&acc_db)?,
             std::slice::from_ref(&snapshot),
         )?;
@@ -474,12 +474,33 @@ pub(crate) fn sync_outcome_label(added: usize, cancelled: bool, partial: bool) -
     }
 }
 
-/// Detailed result for the GUI so partial fetch failures are not reported as success.
+/// Active mobile sync transport negotiated for the phone-pull phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PhoneSyncTransport {
+    #[default]
+    None,
+    V1,
+    V2,
+}
+
+/// Detailed result for the GUI so partial fetch failures and per-source counts stay accurate.
 #[derive(Debug, Default)]
 pub(crate) struct PhoneSyncReport {
     pub(crate) added: usize,
+    pub(crate) phone_added: usize,
+    pub(crate) cloud_added: usize,
+    pub(crate) phone_requested: bool,
+    pub(crate) phone_transport: PhoneSyncTransport,
     pub(crate) active_threads: usize,
     pub(crate) warnings: Vec<String>,
+}
+
+/// Decide whether the Sync V2 probe timeout diagnostic should be attached to user-facing warnings.
+pub(crate) fn should_surface_v2_probe_warning(
+    phone_failed: bool,
+    v1_responded: bool,
+) -> bool {
+    phone_failed && !v1_responded
 }
 
 /// Synchronize messages with explicit control over whether to send a wake-up/pull prompt
@@ -577,30 +598,44 @@ where
         .map(|l| l.uin.as_str())
         .unwrap_or_default()
         .to_string();
-    let pub_key = generate_sync_public_key_for(&uin);
-    let before_total: usize = threads.iter().map(|t| t.messages.len()).sum();
+    let mut pub_key = String::new();
     let mut warnings = Vec::new();
     let mut v2_issue = None;
+    let mut v1_active = false;
+    let mut phone_transport = PhoneSyncTransport::None;
 
     if send_phone_prompt {
+        let uin_for_key = uin.clone();
+        pub_key = tokio::task::spawn_blocking(move || generate_sync_public_key_for(&uin_for_key))
+            .await
+            .unwrap_or_default();
+
         set_last_mobile_sync_status(None);
         set_last_phone_sync_error(None);
         reset_sync_v2_imported_count();
+        reset_v1_tracking();
 
-        // Phase 1 — Dual Sync (iOS V2 -> Android V1 fallback):
-        // iOS dùng Sync V2 (`cmd 590` `transfer_sync2`) và phản hồi rất nhanh (~0.5–1.5s).
-        // Android APK không hỗ trợ `transfer_sync2`, chỉ hỗ trợ Sync V1 (`cmd 12000`
-        // `pull_mobile_msg` -> `transfer_msg`/`syncmsgmb` -> `.db.crypt`).
-        // Vì vậy: gửi `cmd 590` trước KHÔNG kèm V1 (tránh 2 phiên đè nhau trên iOS), thăm dò
-        // 10s; nếu im lặng hoàn toàn thì dọn phiên V2 (`cmd 591` OutDated) rồi bắn V1!
         on_progress(
-            0.10,
+            0.08,
             "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại (hãy mở Zalo trên điện thoại và bấm 'Đồng bộ ngay')…".to_string(),
         );
-        let partitions = chat::resolve_thread_partitions(s, threads).await;
-        crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
+        let has_zproto_wasm = tokio::task::spawn_blocking(|| crate::zproto_host::ZprotoHost::load().is_ok())
+            .await
+            .unwrap_or(false);
+        let partitions = if has_zproto_wasm {
+            let p = chat::resolve_thread_partitions(s, threads).await;
+            crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", p.len()));
+            p
+        } else {
+            crate::logger::log_sync("bỏ qua resolve_thread_partitions vì không có libzproto WASM");
+            Vec::new()
+        };
 
-        let mut v2_sync_id = start_sync_v2_session(s, &partitions).await;
+        let mut v2_sync_id = if has_zproto_wasm {
+            start_sync_v2_session(s, &partitions).await
+        } else {
+            None
+        };
         if v2_sync_id.is_none() {
             v2_issue = Some("Sync V2: không khởi tạo hoặc gửi được yêu cầu; kiểm tra thành phần phụ thuộc và log cục bộ");
             crate::logger::log_sync("S2 V2_START_FAILED");
@@ -609,7 +644,6 @@ where
         let mut v2_got_response = false;
         let probe_start = std::time::Instant::now();
         if v2_sync_id.is_some() {
-            // Match Zalo PC 26.11.12 `shared-worker.js` `connectTimeout: 10_000` (10s).
             for _ in 0..20 {
                 if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
                     if let Some(sid) = v2_sync_id.as_deref() {
@@ -620,10 +654,16 @@ where
                         remove_sync_v2_session(sid);
                     }
                     set_active_v2_sync_id(None);
-                    return Ok(PhoneSyncReport::default());
+                    let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
+                    return Ok(PhoneSyncReport {
+                        phone_requested: true,
+                        active_threads,
+                        ..PhoneSyncReport::default()
+                    });
                 }
                 if last_mobile_sync_status().is_some() {
                     v2_got_response = true;
+                    phone_transport = PhoneSyncTransport::V2;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -661,8 +701,9 @@ where
                         ));
                         if ec == Some(0) {
                             v1_request = Some(request);
+                            phone_transport = PhoneSyncTransport::V1;
                             on_progress(
-                                0.15,
+                                0.14,
                                 "📲 Đã gửi yêu cầu đồng bộ tới Zalo trên điện thoại — hãy mở Zalo trên điện thoại và bấm 'Đồng bộ'…".to_string(),
                             );
                         } else {
@@ -672,25 +713,24 @@ where
                                 .unwrap_or("máy chủ từ chối yêu cầu đồng bộ V1");
                             let err = format!("⚠️ Yêu cầu đồng bộ V1 thất bại (code {code}): {em}");
                             set_last_phone_sync_error(Some(err.clone()));
-                            on_progress(0.15, err);
+                            on_progress(0.14, err);
                         }
                     }
                     Err(e) => {
                         crate::logger::log_sync(&format!("V1 pull_mobile_msg FAIL: {e}"));
                         let err = format!("⚠️ Không gửi được yêu cầu đồng bộ tới điện thoại: {e}");
                         set_last_phone_sync_error(Some(err.clone()));
-                        on_progress(0.15, err);
+                        on_progress(0.14, err);
                     }
                 }
             } else {
                 let err = "⚠️ Không tạo được khoá RSA đồng bộ cho điện thoại".to_string();
                 set_last_phone_sync_error(Some(err.clone()));
-                on_progress(0.15, err);
+                on_progress(0.14, err);
             }
         }
 
-        let v1_active = v1_request.is_some();
-        // Chờ user xác nhận trên phone (tối đa 90s kể cả lúc probe). Không gửi lại gì cả.
+        v1_active = v1_request.is_some();
         let confirm_window = if v2_sync_id.is_some() {
             Duration::from_secs(90).saturating_sub(probe_start.elapsed())
         } else if v1_active {
@@ -711,35 +751,48 @@ where
                     );
                     remove_sync_v2_session(sid);
                 }
-                if v1_active {
+                if v1_active && !pub_key.is_empty() {
                     let _ = chat::cancel_phone_sync(s, &pub_key).await;
                 }
                 set_active_v2_sync_id(None);
-                return Ok(PhoneSyncReport::default());
+                let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
+                return Ok(PhoneSyncReport {
+                    phone_requested: true,
+                    phone_transport,
+                    active_threads,
+                    ..PhoneSyncReport::default()
+                });
+            }
+            if sync_v1_inflight_count() > 0 {
+                confirmed = true;
+                let msg = last_mobile_sync_status()
+                    .unwrap_or_else(|| "📥 Đang tải và giải mã gói đồng bộ từ điện thoại…".to_string());
+                on_progress(0.30, msg);
+                break;
             }
             if let Some(st) = last_mobile_sync_status().as_deref() {
                 let is_error = st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại");
                 if is_error {
                     had_error = true;
                     set_last_phone_sync_error(Some(st.to_string()));
-                    on_progress(1.0, st.to_string());
+                    on_progress(0.48, st.to_string());
                     break;
                 } else if st.contains("từ chối") {
                     rejected = true;
                     set_last_phone_sync_error(Some(st.to_string()));
-                    on_progress(1.0, st.to_string());
+                    on_progress(0.48, st.to_string());
                     break;
                 } else if st.contains("đã xác nhận")
                     || st.contains("đang nén")
+                    || st.contains("Đang tải")
                     || st.contains("giải mã")
-                    || st.contains("Đang tải và giải mã")
                     || st.contains("bỏ qua 1 phân vùng")
                     || st.contains("chờ gói khóa phiên")
                     || st.contains("Đã nhận gói đồng bộ")
                     || st.contains("thành công")
                 {
                     confirmed = true;
-                    on_progress(0.40, st.to_string());
+                    on_progress(0.30, st.to_string());
                     break;
                 } else {
                     on_progress(0.20, st.to_string());
@@ -752,16 +805,22 @@ where
                 crate::socket::send_sync_ack_delete(sid, crate::socket::SYNC_DISPOSE_USER_CANCEL);
                 remove_sync_v2_session(sid);
             }
-            if v1_active {
+            if v1_active && !pub_key.is_empty() {
                 let _ = chat::cancel_phone_sync(s, &pub_key).await;
             }
             set_active_v2_sync_id(None);
-            return Ok(PhoneSyncReport::default());
+            let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
+            return Ok(PhoneSyncReport {
+                phone_requested: true,
+                phone_transport,
+                active_threads,
+                ..PhoneSyncReport::default()
+            });
         }
 
         if confirmed {
-            // Đã xác nhận → chỉ chờ batch / BackupReady, không gửi lại request.
-            on_progress(0.50, "📲 Đã xác nhận — chờ điện thoại nén & gửi gói tin…".to_string());
+            on_progress(0.32, "📲 Đã xác nhận — chờ điện thoại nén & gửi gói tin…".to_string());
+            let hard_deadline = std::time::Instant::now() + Duration::from_secs(600);
             let mut finish_deadline = std::time::Instant::now() + Duration::from_secs(180);
             let mut v2_meta_retry_used = false;
             let mut ok = false;
@@ -769,9 +828,17 @@ where
                 if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
                     break;
                 }
+                let v1_busy = sync_v1_inflight_count() > 0;
+                let v2_busy = sync_v2_inflight_count() > 0;
+                if v1_busy || v2_busy || mobile_sync_idle_secs().is_some_and(|secs| secs < 15) {
+                    let extended = (std::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
+                    if extended > finish_deadline {
+                        finish_deadline = extended;
+                    }
+                }
                 let v2_done = v2_sync_id.is_some()
                     && is_sync_v2_last_seen()
-                    && sync_v2_inflight_count() == 0
+                    && !v2_busy
                     && v2_sync_id
                         .as_deref()
                         .is_none_or(|sid| pending_sync_v2_batch_count(sid) == 0);
@@ -785,7 +852,7 @@ where
                             )
                         });
                     ok = true;
-                    on_progress(0.95, done_msg);
+                    on_progress(0.48, done_msg);
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let _ = sync_v2_batch_lock().lock().await;
                     break;
@@ -812,47 +879,70 @@ where
                             "V2 thiếu metadata sau isLast=1 (12s) -> dọn phiên cũ & tự động yêu cầu phiên Sync V2 mới",
                         );
                         on_progress(
-                            0.55,
+                            0.36,
                             "🔄 Điện thoại thiếu gói khóa phiên (metadata) — đang tự động thử lại phiên đồng bộ…".to_string(),
                         );
                         if let Some(new_sid) = start_sync_v2_session(s, &partitions).await {
                             v2_sync_id = Some(new_sid);
-                            finish_deadline = std::time::Instant::now() + Duration::from_secs(120);
+                            finish_deadline = (std::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
                             tokio::time::sleep(Duration::from_millis(500)).await;
                             continue;
                         } else {
                             let err = "⚠️ Đồng bộ thất bại: điện thoại không gửi gói khóa phiên (metadata) và không thể mở phiên mới — vui lòng thử lại.".to_string();
                             set_last_phone_sync_error(Some(err.clone()));
-                            on_progress(1.0, err);
+                            on_progress(0.48, err);
                             break;
                         }
                     } else {
                         let err = "⚠️ Đồng bộ thất bại: điện thoại không gửi gói khóa phiên (metadata) — hãy mở lại Zalo trên điện thoại rồi thử đồng bộ lại.".to_string();
                         set_last_phone_sync_error(Some(err.clone()));
-                        on_progress(1.0, err);
+                        on_progress(0.48, err);
                         break;
                     }
                 }
                 if let Some(st) = last_mobile_sync_status().as_deref() {
-                    if st.contains("thành công") {
+                    if st.contains("thành công") && !v1_busy && !v2_busy {
                         ok = true;
-                        on_progress(0.95, st.to_string());
+                        on_progress(0.48, st.to_string());
                         if v2_sync_id.is_some() {
-                            // Đợi nhịp ngắn để các batch upload song song (nếu tới lệch thứ tự
-                            // sau gói `isLast=1`) kịp tải & ghi vào SQLite trước khi gửi `cmd 591`.
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                             let _ = sync_v2_batch_lock().lock().await;
                         }
                         break;
-                    } else if st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại") {
+                    } else if (st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại"))
+                        && !v1_busy
+                        && !v2_busy
+                    {
                         set_last_phone_sync_error(Some(st.to_string()));
-                        on_progress(1.0, st.to_string());
+                        on_progress(0.48, st.to_string());
                         break;
                     } else {
-                        on_progress(0.70, st.to_string());
+                        on_progress(0.40, st.to_string());
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let drain_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while (sync_v1_inflight_count() > 0 || sync_v2_inflight_count() > 0)
+                && std::time::Instant::now() < drain_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if !ok {
+                if let Some(st) = last_mobile_sync_status().as_deref() {
+                    if st.contains("thành công") {
+                        ok = true;
+                    } else if (st.contains("Lỗi")
+                        || st.contains("Không thể")
+                        || st.contains("thất bại"))
+                        && last_phone_sync_error().is_none()
+                    {
+                        set_last_phone_sync_error(Some(st.to_string()));
+                    }
+                }
+            }
+            if !ok && sync_v2_imported_count() > 0 && last_phone_sync_error().is_none() {
+                ok = true;
             }
             let cancelled = PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
             if !ok && !cancelled && last_phone_sync_error().is_none() {
@@ -860,12 +950,6 @@ where
                     "⚠️ Hết thời gian chờ gói tin nhắn từ điện thoại (hãy giữ Zalo trên điện thoại mở)".to_string(),
                 ));
             }
-            if v1_active && !ok && !cancelled && last_phone_sync_error().is_none() {
-                let error = "⚠️ Hết thời gian chờ dữ liệu đồng bộ V1 từ điện thoại".to_string();
-                set_last_phone_sync_error(Some(error.clone()));
-                on_progress(1.0, error);
-            }
-            // Xong (hoặc hết chờ) → 591 dọn session V2 hoặc clean/cancel V1.
             if let Some(sid) = v2_sync_id.as_deref() {
                 let reason = if ok {
                     crate::socket::SYNC_DISPOSE_SUCCESS
@@ -878,12 +962,16 @@ where
                 remove_sync_v2_session(sid);
             }
             set_active_v2_sync_id(None);
-            if cancelled && v1_active {
+            if cancelled && v1_active && !pub_key.is_empty() {
                 let _ = chat::cancel_phone_sync(s, &pub_key).await;
-            } else if let Some(pub_k) = get_sync_public_key() {
-                let _ = crate::chat::clean_sync(s, &pub_k).await;
+            } else if v1_active && ok {
+                if let Some(pub_k) = get_sync_public_key() {
+                    let _ = crate::chat::clean_sync(s, &pub_k).await;
+                }
             }
-            clear_sync_keys();
+            if sync_v1_inflight_count() == 0 {
+                clear_sync_keys();
+            }
         } else if v2_sync_id.is_some() || v1_active {
             if !had_error && last_phone_sync_error().is_none() {
                 set_last_phone_sync_error(Some(
@@ -894,15 +982,15 @@ where
                 crate::socket::send_sync_ack_delete(sid, crate::socket::SYNC_DISPOSE_ERROR);
                 remove_sync_v2_session(sid);
             }
-            if v1_active {
+            if v1_active && !pub_key.is_empty() {
                 let _ = chat::cancel_phone_sync(s, &pub_key).await;
             }
             set_active_v2_sync_id(None);
         }
     }
-    // Phase 1b: Synchronize pinned conversations from server (/api/pinconvers/list, #87)
+
     on_progress(
-        0.18,
+        0.52,
         "📌 Đang đồng bộ danh sách hội thoại đã ghim từ máy chủ Zalo…".to_string(),
     );
     if let Ok(pinned_val) = chat::get_pinned(s).await {
@@ -911,21 +999,33 @@ where
     }
 
     if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-        let _ = chat::cancel_phone_sync(s, &pub_key).await;
-        return Ok(PhoneSyncReport::default());
+        if v1_active && !pub_key.is_empty() {
+            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+        }
+        let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
+        return Ok(PhoneSyncReport {
+            phone_requested: send_phone_prompt,
+            phone_transport,
+            active_threads,
+            ..PhoneSyncReport::default()
+        });
     }
 
-    // Phase 2: Drain `lp_chat` only when native WebSocket is offline (matches Zalo PC,
-    // which relies on WS 510/511 pull instead of web HTTP long-polling when socket is open).
     if !crate::socket::is_connected() {
         on_progress(
-            0.22,
+            0.54,
             "📥 WebSocket ngoại tuyến — nhận hàng đợi tin nhắn dự phòng qua HTTP…".to_string(),
         );
         for batch_idx in 0..5 {
             if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                let _ = chat::cancel_phone_sync(s, &pub_key).await;
+                if v1_active && !pub_key.is_empty() {
+                    let _ = chat::cancel_phone_sync(s, &pub_key).await;
+                }
+                let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
                 return Ok(PhoneSyncReport {
+                    phone_requested: send_phone_prompt,
+                    phone_transport,
+                    active_threads,
                     warnings,
                     ..PhoneSyncReport::default()
                 });
@@ -955,8 +1055,8 @@ where
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|r| !r.is_empty() && r != "0");
             on_progress(
-                0.22 + (batch_idx as f32 + 1.0) * 0.04,
-                format!("📥 Đã nhận lô hàng đợi #{} từ điện thoại…", batch_idx + 1),
+                0.54 + (batch_idx as f32 + 1.0) * 0.012,
+                format!("📥 Đã nhận lô hàng đợi #{} từ máy chủ…", batch_idx + 1),
             );
             if more == 0 && !has_reset {
                 break;
@@ -964,9 +1064,8 @@ where
         }
     }
 
-    // Phase 3: Batch-query `/api/preloadconvers/get-last-msgs` across all 1-1 and group conversations
     on_progress(
-        0.45,
+        0.62,
         "🔄 Đang đồng bộ tin nhắn các cuộc trò chuyện 1-1 & nhóm…".to_string(),
     );
     match chat::get_last_msgs(s, &[]).await {
@@ -991,7 +1090,9 @@ where
     let total_chunks = chunks.len().max(1);
     for (idx, chunk) in chunks.into_iter().enumerate() {
         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+            if v1_active && !pub_key.is_empty() {
+                let _ = chat::cancel_phone_sync(s, &pub_key).await;
+            }
             break;
         }
         match chat::get_last_msgs(s, chunk).await {
@@ -1002,7 +1103,7 @@ where
                 sync_error_summary(&error)
             )),
         }
-        let frac = 0.45 + 0.25 * ((idx + 1) as f32 / total_chunks as f32);
+        let frac = 0.62 + 0.14 * ((idx + 1) as f32 / total_chunks as f32);
         on_progress(
             frac,
             format!(
@@ -1013,7 +1114,6 @@ where
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    // Phase 4: Sync Cloud & group conversations via `/api/cm/getrecentv2` + `/api/cm/getoldv2`
     let send2me_id = s
         .login
         .as_ref()
@@ -1033,14 +1133,16 @@ where
     let total_cm = cm_targets.len().max(1);
     for (pos, tidx) in cm_targets.into_iter().enumerate() {
         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+            if v1_active && !pub_key.is_empty() {
+                let _ = chat::cancel_phone_sync(s, &pub_key).await;
+            }
             break;
         }
         let (tid, tname) = {
             let t = &threads[tidx];
             (t.id.clone(), t.name.clone())
         };
-        let frac = 0.70 + 0.25 * ((pos + 1) as f32 / total_cm as f32);
+        let frac = 0.78 + 0.16 * ((pos + 1) as f32 / total_cm as f32);
         on_progress(
             frac,
             format!("☁️ Đang đồng bộ lịch sử: {tname} ({}/{total_cm})…", pos + 1),
@@ -1078,7 +1180,6 @@ where
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    // Phase 5: Resolve contact/group display names, deduplicate, and persist to per-account SQLite & cache
     let uin_str = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let db_path = store::db_path_for_account(&uin_str);
     on_progress(
@@ -1093,9 +1194,7 @@ where
     let uin_for_cache = uin_str.clone();
     let (db_added, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
         let mut st = MessageStore::open(&db_path_clone)?;
-        let n = store::persist_threads(&mut st, &snapshot)?;
-        // Hydrate ngược từ SQLite để nạp toàn bộ tin nhắn 1-1 & nhóm vừa giải mã
-        // từ Sync V2/V1 trước khi ghi `accounts/<uin>_threads.json`.
+        let n = store::persist_received_messages(&mut st, &snapshot)?;
         let _ = st.hydrate_threads(&mut snapshot, 100);
         chat::save_threads_cache_for(&uin_for_cache, &snapshot);
         Ok((n, snapshot))
@@ -1105,18 +1204,17 @@ where
     chat::resolve_thread_names(s, threads).await;
     chat::deduplicate_threads(threads, None);
     chat::save_threads_cache_for(&uin_str, threads);
-    let after_total: usize = threads.iter().map(|t| t.messages.len()).sum();
-    // A Cloud/group-only operation must not reuse the previous mobile counter.
-    let mobile_added = scoped_mobile_count(send_phone_prompt, sync_v2_imported_count());
-    let cache_delta = after_total.saturating_sub(before_total);
-    let added = (db_added + mobile_added).max(cache_delta);
-    // These are separate observed counters, not a disjoint per-source total.
+
+    let phone_added = scoped_mobile_count(send_phone_prompt, sync_v2_imported_count());
+    let cloud_added = db_added;
+    let added = phone_added.saturating_add(cloud_added);
+    let responded_v1 = v1_responded();
     crate::logger::log_sync(&format!(
-        "S3 COUNTS phone_requested={send_phone_prompt} persisted_delta={db_added} mobile_counter={mobile_added} cache_delta={cache_delta}"
+        "S3 COUNTS phone_requested={send_phone_prompt} transport={phone_transport:?} v1_responded={responded_v1} phone_added={phone_added} cloud_added={cloud_added}"
     ));
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
     let phone_failed = send_phone_prompt && last_phone_sync_error().is_some();
-    if phone_failed {
+    if should_surface_v2_probe_warning(phone_failed, responded_v1) {
         if let Some(issue) = v2_issue {
             warnings.push(issue.into());
         }
@@ -1124,15 +1222,25 @@ where
     let cancelled = PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
     let label = sync_outcome_label(added, cancelled, phone_failed || !warnings.is_empty());
     crate::logger::log_sync(&format!(
-        "S2 END added_estimate={added} active_threads={active_threads} phone_failed={phone_failed} cancelled={cancelled} warnings={}",
+        "S2 END added={added} phone_added={phone_added} cloud_added={cloud_added} active_threads={active_threads} phone_failed={phone_failed} cancelled={cancelled} warnings={}",
         warnings.len()
     ));
-    let final_msg = format!(
-        "{label}: {added} tin mới (tổng hợp, chưa tách nguồn), {active_threads} hội thoại có tin nhắn."
-    );
+    let final_msg = if send_phone_prompt {
+        format!(
+            "{label}: {phone_added} tin từ điện thoại, {cloud_added} tin từ Cloud/Nhóm ({active_threads} hội thoại có tin nhắn)."
+        )
+    } else {
+        format!(
+            "{label}: {cloud_added} tin mới từ Cloud/Nhóm ({active_threads} hội thoại có tin nhắn)."
+        )
+    };
     on_progress(1.0, final_msg);
     Ok(PhoneSyncReport {
         added,
+        phone_added,
+        cloud_added,
+        phone_requested: send_phone_prompt,
+        phone_transport,
         active_threads,
         warnings,
     })
@@ -1145,374 +1253,7 @@ pub async fn import_mobile_backup_container(
     url: &str,
     encrypted_key: &str,
 ) -> Result<usize> {
-    use aes::cipher::{BlockDecryptMut, KeyIvInit};
-    use base64::Engine;
-    use rsa::Pkcs1v15Encrypt;
-    use rusqlite::Connection;
-    use serde_json::json;
-    use std::collections::{HashMap, HashSet};
-    use std::io::Cursor;
-    use crate::store::StoredMessage;
-
-    if url.is_empty() {
-        anyhow::bail!("empty backup url");
-    }
-
-    let (priv_key, pub_key_b64) = get_sync_keys()
-        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy khoá RSA phiên đồng bộ hiện tại"))?;
-
-    let raw_key = if !encrypted_key.is_empty() {
-        let enc_bytes = base64::engine::general_purpose::STANDARD.decode(encrypted_key)?;
-        priv_key.decrypt(Pkcs1v15Encrypt, &enc_bytes)?
-    } else {
-        anyhow::bail!("encrypted_key is empty");
-    };
-
-    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download backup: HTTP {}", resp.status());
-    }
-
-    let crypt_data = resp.bytes().await?;
-    if crypt_data.len() < 48 {
-        anyhow::bail!("backup file too small: {} bytes", crypt_data.len());
-    }
-
-    let hex_key: String = raw_key.iter().map(|b| format!("{:02X}", b)).collect();
-    let key_32 = &hex_key.as_bytes()[..32];
-    type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
-
-    let chunk_size = 65536;
-    let iv_zero = [0u8; 16];
-    let mut decrypted = Vec::with_capacity(crypt_data.len());
-
-    for chunk in crypt_data.chunks(chunk_size) {
-        let rem = chunk.len() % 16;
-        let aligned_len = chunk.len() - rem;
-        let mut buf = chunk[..aligned_len].to_vec();
-
-        let dec = Aes256CbcDec::new(key_32.into(), &iv_zero.into());
-        dec.decrypt_padded_mut::<cipher::block_padding::NoPadding>(&mut buf)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-
-        decrypted.extend_from_slice(&buf);
-        if rem > 0 {
-            decrypted.extend_from_slice(&chunk[aligned_len..]);
-        }
-    }
-
-    let magic = decrypted.get(..7).unwrap_or_default();
-    if magic != b"ZDB4.0\0" {
-        anyhow::bail!("invalid backup container magic: {:?}", magic);
-    }
-
-    let mut offset = 14;
-    if offset + 4 > decrypted.len() {
-        anyhow::bail!("truncated container header");
-    }
-    let n_files = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
-    offset += 4;
-
-    let mut toc = Vec::new();
-    let mut fids = Vec::new();
-    let mut gids = Vec::new();
-
-    for _ in 0..n_files {
-        if offset + 4 > decrypted.len() {
-            break;
-        }
-        let name_len = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
-        offset += 4;
-        if offset + name_len > decrypted.len() {
-            break;
-        }
-        let raw_name = String::from_utf8_lossy(&decrypted[offset..offset + name_len]).to_string();
-        offset += name_len;
-        if offset + 4 > decrypted.len() {
-            break;
-        }
-        let size = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
-        offset += 4;
-
-        let safe_name = std::path::Path::new(&raw_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        if safe_name.is_empty() {
-            toc.push((String::new(), size));
-            continue;
-        }
-        let stem = safe_name.trim_end_matches(".db");
-        if stem.starts_with("group_") {
-            if let Ok(gid) = stem[6..].parse::<i64>() {
-                gids.push(gid);
-            }
-        } else if let Ok(fid) = stem.parse::<i64>() {
-            fids.push(fid);
-        }
-
-        toc.push((safe_name, size));
-    }
-    let toc_end = offset;
-
-    if toc_end >= decrypted.len() {
-        anyhow::bail!("corrupted container: toc extends beyond payload");
-    }
-    let xz_slice = &decrypted[toc_end..];
-    let end_pos = xz_slice
-        .windows(2)
-        .rposition(|w| w == b"YZ")
-        .ok_or_else(|| anyhow::anyhow!("XZ footer not found"))?
-        + 2;
-
-    let mut cursor = Cursor::new(&xz_slice[..end_pos]);
-    let mut payload = Vec::new();
-    lzma_rs::xz_decompress(&mut cursor, &mut payload)?;
-
-    let temp_dir = std::env::temp_dir().join(format!(
-        "ctdozlite_sync_{}",
-        crate::param_cipher::random_hex(8)
-    ));
-    let _ = std::fs::create_dir_all(&temp_dir);
-
-    let mut curr_offset = 0;
-    let mut extracted_files: Vec<(String, std::path::PathBuf, Option<i64>, bool)> = Vec::new();
-    let mut seen_fids: HashSet<i64> = fids.iter().copied().collect();
-    let mut all_fids: Vec<i64> = fids.clone();
-
-    for (name, size) in &toc {
-        if curr_offset + size > payload.len() {
-            break;
-        }
-        let db_bytes = &payload[curr_offset..curr_offset + size];
-        curr_offset += size;
-        if name.is_empty() {
-            continue;
-        }
-        let stem = name.trim_end_matches(".db");
-        let is_group_db = stem.starts_with("group_");
-        let file_fid = if is_group_db {
-            None
-        } else {
-            stem.parse::<i64>().ok()
-        };
-        let temp_db_path = temp_dir.join(name);
-        if std::fs::write(&temp_db_path, db_bytes).is_err() {
-            continue;
-        }
-        if let Ok(conn) = Connection::open(&temp_db_path) {
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT DISTINCT SenderId FROM ChatContent WHERE SenderId > 0")
-            {
-                if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-                    for sid in rows.flatten() {
-                        if sid > 0 && seen_fids.insert(sid) {
-                            all_fids.push(sid);
-                        }
-                    }
-                }
-            }
-        }
-        extracted_files.push((name.clone(), temp_db_path, file_fid, is_group_db));
-    }
-
-    let mut fid_to_uid: HashMap<i64, String> = HashMap::new();
-    let mut id_map: HashMap<String, String> = HashMap::new();
-    let fid_chunks: Vec<&[i64]> = if all_fids.is_empty() {
-        Vec::new()
-    } else {
-        all_fids.chunks(200).collect()
-    };
-    let gid_chunks: Vec<&[i64]> = if gids.is_empty() {
-        Vec::new()
-    } else {
-        gids.chunks(200).collect()
-    };
-    let n_calls = fid_chunks.len().max(gid_chunks.len());
-    for i in 0..n_calls {
-        let f_slice = fid_chunks.get(i).copied().unwrap_or(&[]);
-        let g_slice = gid_chunks.get(i).copied().unwrap_or(&[]);
-        let noise_body = json!({
-            "fids": f_slice,
-            "gids": g_slice
-        });
-        let enc_params = s.encoded_params(&noise_body)?;
-        let znoise_url = format!("https://zwid.api.zalo.me/api/znoise?{}", s.common_params());
-        let resp = s.post_form(&znoise_url, format!("params={enc_params}")).await?;
-        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-        if let Some(data) = dec.get("data") {
-            if let Some(arr) = data.get("fids").and_then(|v| v.as_array()) {
-                for (fid, thread_id_val) in f_slice.iter().zip(arr.iter()) {
-                    if let Some(tid) = thread_id_val.as_str() {
-                        let tid_str = tid.trim().to_string();
-                        if !tid_str.is_empty() {
-                            fid_to_uid.insert(*fid, tid_str.clone());
-                            if fids.contains(fid) {
-                                id_map.insert(format!("{fid}.db"), tid_str);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(arr) = data.get("gids").and_then(|v| v.as_array()) {
-                for (gid, thread_id_val) in g_slice.iter().zip(arr.iter()) {
-                    if let Some(tid) = thread_id_val.as_str() {
-                        let tid_str = tid.trim().to_string();
-                        if !tid_str.is_empty() {
-                            id_map.insert(format!("group_{gid}.db"), tid_str);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let db_path = crate::store::db_path_for_account(&uin);
-    let mut store = crate::store::MessageStore::open(&db_path)?;
-
-    let my_uid = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
-    let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
-    let mut total_imported = 0;
-
-    for (name, temp_db_path, file_fid, is_group_db) in extracted_files {
-        let Some(thread_id) = id_map.get(&name).cloned() else {
-            continue;
-        };
-
-        if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
-            let short: String = thread_id.chars().take(8).collect();
-            cached_threads.push(Thread {
-                id: thread_id.clone(),
-                name: format!("Hội thoại {short}"),
-                is_group: is_group_db,
-                ..Default::default()
-            });
-        }
-
-        let Ok(conn) = Connection::open(&temp_db_path) else {
-            continue;
-        };
-
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT SenderId, CliMsgId, GlbMsgId, MsgStatus, MsgType, TimeStamp, MsgContent, BinNet 
-             FROM ChatContent ORDER BY TimeStamp ASC",
-        ) else {
-            continue;
-        };
-
-        let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<Vec<u8>>>(7)?,
-            ))
-        }) else {
-            continue;
-        };
-
-        for r in rows.flatten() {
-            let (sender_id_num, cli_msg_id, glb_msg_id, _status, msg_type_num, ts, content_opt, bin_net_opt) = r;
-            let mapped_sender = fid_to_uid.get(&sender_id_num);
-            let is_outgoing = mapped_sender.is_some_and(|u| !my_uid.is_empty() && u == &my_uid)
-                || (!is_group_db && file_fid.is_some_and(|f| sender_id_num > 0 && sender_id_num != f));
-            let sender_id = if is_outgoing {
-                my_uid.clone()
-            } else if let Some(u) = mapped_sender {
-                u.clone()
-            } else if !is_group_db {
-                thread_id.clone()
-            } else {
-                sender_id_num.to_string()
-            };
-            let sender_name = if is_outgoing { my_name.clone() } else { String::new() };
-
-            let msg_id = if glb_msg_id > 0 {
-                glb_msg_id.to_string()
-            } else {
-                cli_msg_id.to_string()
-            };
-
-            let mut text = content_opt.unwrap_or_default().trim().to_string();
-            let mut msg_type = "webchat".to_string();
-
-            if text.is_empty() {
-                if let Some(bn) = &bin_net_opt {
-                    let s_latin = String::from_utf8_lossy(bn);
-                    if let Some(pos) = s_latin.find("maps.app.goo.gl") {
-                        msg_type = "chat.link".to_string();
-                        let sub = &s_latin[pos..];
-                        let end_url = sub.find(['"', '}', '\\', ' ']).unwrap_or(sub.len());
-                        let url = format!("https://{}", &sub[..end_url]);
-                        text = format!("Tôi đang trên đường tới. Bạn có thể xem tiến độ đi đường và thời gian đến của tôi trên Maps: {url}");
-                    } else if msg_type_num == 10 {
-                        msg_type = "chat.sticker".to_string();
-                        text = "[Nhãn dán]".to_string();
-                    } else if msg_type_num == 3 {
-                        msg_type = "chat.photo".to_string();
-                        text = "[Hình ảnh]".to_string();
-                    } else if msg_type_num == 12 {
-                        msg_type = "chat.link".to_string();
-                        text = "[Liên kết]".to_string();
-                    }
-                }
-            }
-
-            if text.is_empty() {
-                if msg_type_num == 10 {
-                    text = "[Nhãn dán]".to_string();
-                } else if msg_type_num == 3 {
-                    text = "[Hình ảnh]".to_string();
-                } else if msg_type_num == 12 {
-                    text = "[Liên kết]".to_string();
-                }
-            }
-
-            let sm = StoredMessage {
-                msg_id,
-                thread_id: thread_id.clone(),
-                sender_id,
-                sender_name,
-                text,
-                msg_type,
-                ts,
-                is_outgoing,
-                raw_json: String::new(),
-            };
-
-            if store.upsert_message(&sm).unwrap_or(false) {
-                total_imported += 1;
-            }
-        }
-    }
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
-    crate::chat::save_threads_cache_for(&uin, &cached_threads);
-
-    // Notify Zalo server and phone that snapshot is downloaded, dismissing mobile spinner
-    let _ = crate::chat::clean_sync(s, &pub_key_b64).await;
-    clear_sync_keys();
-
-    Ok(total_imported)
+    crate::mobile_sync_v1::import_mobile_backup_container_v1(s, url, encrypted_key).await
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -1615,35 +1356,33 @@ pub struct SyncV2Meta {
 }
 
 pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
-    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download v2 meta: HTTP {}", resp.status());
-    }
-
-    let bytes = resp.bytes().await?;
-    // wasmtime host (không cần Node.js). Keys phải tồn tại trong bộ nhớ tiến
-    // trình (generate_sync_v2_keys đã chạy trước khi request sync).
+    let bytes = crate::mobile_sync_v1::download_sync_bytes_with_retry(
+        s,
+        url,
+        MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+        "metadata Sync V2",
+    )
+    .await?;
     let keys = current_v2_keys_raw()?;
-    let host = crate::zproto_host::ZprotoHost::load()?;
-    let mut session_record: Option<Vec<u8>> = None;
-    let mut last: Option<crate::zproto_host::DecryptedMeta> = None;
-    for chunk in crate::zproto_host::split_frames(&bytes)? {
-        let m = host.decrypt_metadata(&chunk, &keys.ik_pub, &keys.ik_priv, &keys.ek_priv, session_record.as_deref())?;
-        session_record = Some(m.session_record.clone());
-        last = Some(m);
-    }
-    let m = last.ok_or_else(|| anyhow::anyhow!("metadata rỗng"))?;
+    let m = tokio::task::spawn_blocking(move || -> Result<crate::zproto_host::DecryptedMeta> {
+        let host = crate::zproto_host::ZprotoHost::load()?;
+        let mut session_record: Option<Vec<u8>> = None;
+        let mut last: Option<crate::zproto_host::DecryptedMeta> = None;
+        for chunk in crate::zproto_host::split_frames(&bytes)? {
+            let dec = host.decrypt_metadata(
+                &chunk,
+                &keys.ik_pub,
+                &keys.ik_priv,
+                &keys.ek_priv,
+                session_record.as_deref(),
+            )?;
+            session_record = Some(dec.session_record.clone());
+            last = Some(dec);
+        }
+        last.ok_or_else(|| anyhow::anyhow!("metadata rỗng"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("tác vụ giải mã metadata Sync V2 bị gián đoạn: {e}"))??;
     store_v2_session(&m.session_record);
     Ok(SyncV2Meta {
         session_id: m.session_id,
@@ -1698,16 +1437,80 @@ static SYNC_V2_IMPORTED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static SYNC_V2_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static SYNC_V1_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static SYNC_V1_RESPONDED: AtomicBool = AtomicBool::new(false);
+static MOBILE_SYNC_LAST_ACTIVITY_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static PENDING_V2_BATCHES: std::sync::Mutex<Vec<(String, String, bool)>> =
     std::sync::Mutex::new(Vec::new());
 static SYNC_V2_PENDING_LAST_AT_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// RAII guard tracking active Mobile Sync V1 `.db.crypt` download/decrypt/ingest operations.
+pub struct SyncV1InflightGuard;
+
+impl SyncV1InflightGuard {
+    /// Enter an active V1 backup transfer, preventing premature Phase 1 timeout or key cleanup.
+    pub fn enter() -> Self {
+        SYNC_V1_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        mark_v1_responded();
+        touch_mobile_sync_activity();
+        Self
+    }
+}
+
+impl Drop for SyncV1InflightGuard {
+    fn drop(&mut self) {
+        let _ = SYNC_V1_INFLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(1))
+        });
+        touch_mobile_sync_activity();
+    }
+}
+
+/// Number of currently running Mobile Sync V1 backup container imports.
+pub fn sync_v1_inflight_count() -> usize {
+    SYNC_V1_INFLIGHT.load(Ordering::SeqCst)
+}
+
+/// Record that the user's phone responded on Mobile Sync V1 (Android).
+pub fn mark_v1_responded() {
+    SYNC_V1_RESPONDED.store(true, Ordering::Release);
+}
+
+/// Return `true` when the phone responded on Sync V1 during the current run.
+pub fn v1_responded() -> bool {
+    SYNC_V1_RESPONDED.load(Ordering::Acquire)
+}
+
+/// Update the mobile sync liveness timestamp whenever download chunks or status events arrive.
+pub fn touch_mobile_sync_activity() {
+    let now = u64::try_from(crate::login::unix_now()).unwrap_or(0);
+    MOBILE_SYNC_LAST_ACTIVITY_SECS.store(now, Ordering::Release);
+}
+
+/// Seconds elapsed since the last recorded mobile sync progress event, if any.
+pub fn mobile_sync_idle_secs() -> Option<u64> {
+    let ts = MOBILE_SYNC_LAST_ACTIVITY_SECS.load(Ordering::Acquire);
+    if ts == 0 {
+        None
+    } else {
+        let now = u64::try_from(crate::login::unix_now()).unwrap_or(0);
+        Some(now.saturating_sub(ts))
+    }
+}
+
+fn reset_v1_tracking() {
+    SYNC_V1_RESPONDED.store(false, Ordering::Release);
+    MOBILE_SYNC_LAST_ACTIVITY_SECS.store(0, Ordering::Release);
+}
 
 pub struct SyncV2InflightGuard;
 
 impl SyncV2InflightGuard {
     pub fn enter() -> Self {
         SYNC_V2_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        touch_mobile_sync_activity();
         Self
     }
 }
@@ -1717,6 +1520,7 @@ impl Drop for SyncV2InflightGuard {
         let _ = SYNC_V2_INFLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
             Some(v.saturating_sub(1))
         });
+        touch_mobile_sync_activity();
     }
 }
 
@@ -1864,6 +1668,7 @@ pub fn reset_for_account_switch() {
     set_latest_mobile_temp_key("");
     set_last_mobile_sync_status(None);
     set_last_phone_sync_error(None);
+    reset_v1_tracking();
     clear_sync_keys();
     if let Ok(mut g) = CURRENT_V2_KEYS.lock() {
         *g = None;
@@ -1901,6 +1706,16 @@ pub fn mark_backup_url_seen(url: &str) -> bool {
         return set.insert(trimmed.to_string());
     }
     true
+}
+
+/// Remove a failed V1 backup URL from the seen set so retries or re-deliveries are not permanently dropped.
+pub fn unmark_backup_url_seen(url: &str) {
+    let trimmed = url.trim();
+    if !trimmed.is_empty() {
+        if let Ok(mut set) = PROCESSED_BACKUP_URLS.lock() {
+            set.remove(trimmed);
+        }
+    }
 }
 
 pub fn sync_v2_batch_lock() -> &'static tokio::sync::Mutex<()> {
@@ -3187,154 +3002,170 @@ pub(crate) async fn import_sync_v2_messages_inner(
     is_last: bool,
 ) -> Result<usize> {
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
+    let my_name = s
+        .login
+        .as_ref()
+        .map(|l| l.display_name.clone())
+        .unwrap_or_else(|| "Tôi".into());
 
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download v2 messages: HTTP {}", resp.status());
-    }
-
-    let bytes = resp.bytes().await?;
-    // wasmtime host (không cần Node.js). Multi-chunk: decrypt + unpack từng
-    // chunk, nối protobuf bytes lại (đúng luồng HistoryCodec mẫu).
-    let host = crate::zproto_host::ZprotoHost::load()?;
+    let bytes = crate::mobile_sync_v1::download_sync_bytes_with_retry(
+        s,
+        url,
+        MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+        "gói tin nhắn Sync V2",
+    )
+    .await?;
     let session_record = current_v2_session()?;
-    let frames = crate::zproto_host::split_frames(&bytes)?;
-    if frames.is_empty() {
-        anyhow::bail!("gói sync rỗng (không có frame nào)");
-    }
-    let mut parts: Vec<u8> = Vec::new();
-    for chunk in frames {
-        let res = host.decrypt_message(&chunk, &session_record)?;
-        if res.plaintext.is_empty() {
-            anyhow::bail!("giải mã sync trả về rỗng (payload lỗi)");
-        }
-        let remaining = MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES.saturating_sub(parts.len());
-        let unpacked = try_decompress_sync_payload_with_limit(&res.plaintext, remaining)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if parts.len().saturating_add(unpacked.len()) > MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES {
-            anyhow::bail!(
-                "tổng dung lượng payload sync vượt quá giới hạn ({} bytes)",
-                MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES
-            );
-        }
-        parts.extend_from_slice(&unpacked);
-    }
-    let decrypted_bytes = parts;
-    let decompressed =
-        try_decompress_sync_payload_with_limit(&decrypted_bytes, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let partitions = parse_sync_chunk(&decompressed).ok_or_else(|| {
-        anyhow::anyhow!(
-            "payload sync hỏng ({} bytes sau giải mã, parse thất bại)",
-            decompressed.len()
-        )
-    })?;
     let db_path = crate::store::db_path_for_account(&uin);
-    let mut store = crate::store::MessageStore::open(&db_path)?;
-    let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
-    let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
 
-    let mut imported = 0;
-    for part in partitions {
-        let part_msg_count = part.messages.len();
-        let mut part_oa_cards = 0usize;
-        let (mut thread_id, is_group_hint) = map_sync_v2_partition_id(&part.id);
-        let thread_known = cached_threads.iter().any(|t| t.id == thread_id);
-        if !thread_known && is_group_hint != Some(true) {
-            if let Some(peer_uid) = part.messages.iter().find_map(|m| {
-                let sid = m.sender_id.trim();
-                (!sid.is_empty() && sid != uin && sid.bytes().all(|b| b.is_ascii_digit()))
-                    .then(|| sid.to_string())
-            }) {
-                thread_id = peer_uid;
+    let imported = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let host = crate::zproto_host::ZprotoHost::load()?;
+        let frames = crate::zproto_host::split_frames(&bytes)?;
+        if frames.is_empty() {
+            anyhow::bail!("gói sync rỗng (không có frame nào)");
+        }
+        let mut parts: Vec<u8> = Vec::new();
+        for chunk in frames {
+            let res = host.decrypt_message(&chunk, &session_record)?;
+            if res.plaintext.is_empty() {
+                anyhow::bail!("giải mã sync trả về rỗng (payload lỗi)");
             }
+            let remaining = MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES.saturating_sub(parts.len());
+            let unpacked = try_decompress_sync_payload_with_limit(&res.plaintext, remaining)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if parts.len().saturating_add(unpacked.len()) > MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES {
+                anyhow::bail!(
+                    "tổng dung lượng payload sync vượt quá giới hạn ({} bytes)",
+                    MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES
+                );
+            }
+            parts.extend_from_slice(&unpacked);
         }
-        if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
-            let short: String = thread_id.chars().take(8).collect();
-            cached_threads.push(Thread {
-                id: thread_id.clone(),
-                name: format!("Hội thoại {short}"),
-                is_group: is_group_hint.unwrap_or(false),
-                ..Default::default()
-            });
-        }
-        let peer_thread_name = cached_threads
-            .iter()
-            .find(|t| t.id == thread_id && !t.is_group)
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        let mut decoded_batch: Vec<(crate::store::StoredMessage, u64)> =
-            Vec::with_capacity(part.messages.len());
-        for m in part.messages {
-            let cli_id = m.client_id;
-            let mt_num = m.msg_type;
-            let att_len = m.attaches.len();
-            let content_len = m.content.len();
-            let att0_diag = m
-                .attaches
-                .first()
-                .map(|a| {
-                    format!(
-                        "t={:?} act={:?} p={} e={} r={}",
-                        a.attach_type,
-                        a.action,
-                        a.params.as_ref().map_or(0, String::len),
-                        a.ext_info.as_ref().map_or(0, String::len),
-                        a.remains.as_ref().map_or(0, String::len)
-                    )
-                })
-                .unwrap_or_default();
-            let sm = decode_sync_v2_proto_message(
-                m,
-                &thread_id,
-                &uin,
-                &my_name,
-                &peer_thread_name,
-            );
-            if sm.raw_json.contains("oa_card") {
-                part_oa_cards += 1;
-            } else if sm.raw_json.is_empty() && (mt_num != 0 || att_len > 0) {
+        let decrypted_bytes = parts;
+        let decompressed = try_decompress_sync_payload_with_limit(
+            &decrypted_bytes,
+            MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let partitions = parse_sync_chunk(&decompressed).ok_or_else(|| {
+            anyhow::anyhow!(
+                "payload sync hỏng ({} bytes sau giải mã, parse thất bại)",
+                decompressed.len()
+            )
+        })?;
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
+
+        let imported = store.in_transaction(|store| {
+            let mut imported_count = 0usize;
+            for part in partitions {
+                let part_msg_count = part.messages.len();
+                let mut part_oa_cards = 0usize;
+                let (mut thread_id, is_group_hint) = map_sync_v2_partition_id(&part.id);
+                let thread_known = cached_threads.iter().any(|t| t.id == thread_id);
+                if !thread_known && is_group_hint != Some(true) {
+                    if let Some(peer_uid) = part.messages.iter().find_map(|m| {
+                        let sid = m.sender_id.trim();
+                        (!sid.is_empty() && sid != uin && sid.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| sid.to_string())
+                    }) {
+                        thread_id = peer_uid;
+                    }
+                }
+                let is_group = is_group_hint.unwrap_or(false);
+                if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
+                    let short: String = thread_id.chars().take(8).collect();
+                    cached_threads.push(Thread {
+                        id: thread_id.clone(),
+                        name: format!("Hội thoại {short}"),
+                        is_group,
+                        ..Default::default()
+                    });
+                }
+                let peer_thread_name = cached_threads
+                    .iter()
+                    .find(|t| t.id == thread_id && !t.is_group)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                let mut decoded_batch: Vec<(crate::store::StoredMessage, u64)> =
+                    Vec::with_capacity(part.messages.len());
+                let mut max_ts = 0i64;
+                for m in part.messages {
+                    let cli_id = m.client_id;
+                    let mt_num = m.msg_type;
+                    let att_len = m.attaches.len();
+                    let content_len = m.content.len();
+                    let att0_diag = m
+                        .attaches
+                        .first()
+                        .map(|a| {
+                            format!(
+                                "t={:?} act={:?} p={} e={} r={}",
+                                a.attach_type,
+                                a.action,
+                                a.params.as_ref().map_or(0, String::len),
+                                a.ext_info.as_ref().map_or(0, String::len),
+                                a.remains.as_ref().map_or(0, String::len)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let sm = decode_sync_v2_proto_message(
+                        m,
+                        &thread_id,
+                        &uin,
+                        &my_name,
+                        &peer_thread_name,
+                    );
+                    if sm.ts > max_ts {
+                        max_ts = sm.ts;
+                    }
+                    if sm.raw_json.contains("oa_card") {
+                        part_oa_cards += 1;
+                    } else if sm.raw_json.is_empty() && (mt_num != 0 || att_len > 0) {
+                        crate::logger::log_sync(&format!(
+                            "v2_empty_raw tid={} mid={} mt={} clen={} atts={} {}",
+                            thread_id, sm.msg_id, mt_num, content_len, att_len, att0_diag
+                        ));
+                    }
+                    decoded_batch.push((sm, cli_id));
+                }
+                let cached_ref = cached_threads.iter().find(|t| t.id == thread_id);
+                backfill_sync_v2_partition_quotes(&mut decoded_batch, cached_ref);
+                for (sm, _) in decoded_batch {
+                    if store.insert_imported_message(&sm)? {
+                        imported_count += 1;
+                    }
+                }
+                if !thread_id.is_empty() {
+                    let short: String = thread_id.chars().take(8).collect();
+                    let st_thread = crate::store::StoredThread {
+                        thread_id: thread_id.clone(),
+                        name: format!("Hội thoại {short}"),
+                        is_group,
+                        last_ts: max_ts,
+                        vanish_duration_sec: 0,
+                        vanish_started_at_sec: 0,
+                        last_read_msg_id: String::new(),
+                    };
+                    store.upsert_thread(&st_thread)?;
+                }
                 crate::logger::log_sync(&format!(
-                    "v2_empty_raw tid={} mid={} mt={} clen={} atts={} {}",
-                    thread_id, sm.msg_id, mt_num, content_len, att_len, att0_diag
+                    "v2_part part={} -> tid={} msgs={} oa_cards={}",
+                    part.id, thread_id, part_msg_count, part_oa_cards
                 ));
             }
-            decoded_batch.push((sm, cli_id));
-        }
-        let cached_ref = cached_threads.iter().find(|t| t.id == thread_id);
-        backfill_sync_v2_partition_quotes(&mut decoded_batch, cached_ref);
-        for (sm, _) in decoded_batch {
-            if store.upsert_message(&sm).unwrap_or(false) {
-                imported += 1;
-            }
-        }
-        crate::logger::log_sync(&format!(
-            "v2_part part={} -> tid={} msgs={} oa_cards={}",
-            part.id, thread_id, part_msg_count, part_oa_cards
-        ));
-    }
+            Ok(imported_count)
+        })?;
 
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
-    crate::chat::save_threads_cache_for(&uin, &cached_threads);
+        let _ = store.hydrate_threads(&mut cached_threads, 50);
+        crate::chat::save_threads_cache_for(&uin, &cached_threads);
+        Ok(imported)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("tác vụ lưu gói Sync V2 bị gián đoạn: {e}"))??;
 
-    // Không xoá `SYNC_V2_SESSIONS` ngay tại `is_last == true` vì các gói upload
-    // song song có thể tới trễ hơn gói `isLast=1` vài trăm ms; việc dọn session
-    // được thực hiện tập trung ở cuối Phase 1 sau khi gửi `cmd 591`.
     let _ = (sync_id, is_last);
-
-    // Keys/session giữ trong bộ nhớ tiến trình (CURRENT_V2_KEYS/_SESSION),
-    // không còn file temp sync_v2_*.bin/json của helper JS.
-
     Ok(imported)
 }
 
@@ -3358,11 +3189,18 @@ mod s2_sync_diagnostic_tests {
 
 #[cfg(test)]
 mod s3_counter_regression {
-    use super::scoped_mobile_count;
+    use super::{scoped_mobile_count, should_surface_v2_probe_warning};
     #[test]
     fn s3_cloud_only_ignores_stale_mobile_counter() {
         assert_eq!(scoped_mobile_count(false, 1992), 0);
         assert_eq!(scoped_mobile_count(true, 6), 6);
         assert_eq!(scoped_mobile_count(true, 0), 0);
+    }
+
+    #[test]
+    fn v2_probe_warning_suppressed_when_android_v1_engaged() {
+        assert!(!should_surface_v2_probe_warning(true, true));
+        assert!(!should_surface_v2_probe_warning(false, false));
+        assert!(should_surface_v2_probe_warning(true, false));
     }
 }

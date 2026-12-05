@@ -142,22 +142,35 @@ pub(super) async fn handle_mobile_sync_controls(
                 ctx.request_repaint();
             }
             crate::chat::MobileSyncControlEvent::MobileBusyRestoring => {
-                let note = if trigger_sync_on_login {
-                    "⚠️ Điện thoại đang bận sao lưu/khôi phục phiên trước — hãy mở Zalo trên điện thoại xác nhận hoặc thử lại sau ít phút".to_string()
-                } else {
-                    "⏳ Điện thoại đang nén và chuẩn bị dữ liệu tin nhắn…".to_string()
-                };
+                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    crate::history_sync::mark_v1_responded();
+                }
+                crate::history_sync::touch_mobile_sync_activity();
+                let note = "⏳ Điện thoại đang nén và chuẩn bị dữ liệu tin nhắn…".to_string();
                 crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
             crate::chat::MobileSyncControlEvent::UserConfirmed => {
+                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    crate::history_sync::mark_v1_responded();
+                }
+                crate::history_sync::touch_mobile_sync_activity();
                 let note = "📲 Điện thoại đã xác nhận đồng bộ — đang nén và đóng gói tin nhắn…".to_string();
                 crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
             crate::chat::MobileSyncControlEvent::UserRejected => {
+                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    crate::history_sync::mark_v1_responded();
+                }
                 let note = "⚠️ Bạn đã từ chối yêu cầu đồng bộ tin nhắn trên điện thoại".to_string();
                 crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
@@ -169,10 +182,12 @@ pub(super) async fn handle_mobile_sync_controls(
                 encrypted_key,
                 ..
             } => {
+                crate::history_sync::mark_v1_responded();
                 if !crate::history_sync::mark_backup_url_seen(&url) {
                     crate::logger::log_sync(&format!("bỏ qua BackupReady trùng: {file_name}"));
                     continue;
                 }
+                let _v1_inflight = crate::history_sync::SyncV1InflightGuard::enter();
                 let status_dl = format!("📥 Đang tải và giải mã gói đồng bộ tin nhắn ({file_name})…");
                 crate::history_sync::set_last_mobile_sync_status(Some(status_dl.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(status_dl));
@@ -190,7 +205,10 @@ pub(super) async fn handle_mobile_sync_controls(
                         }
                     }
                     Err(e) => {
-                        let err_note = format!("⚠️ Không thể giải mã gói đồng bộ ({file_name}): {e}");
+                        crate::history_sync::unmark_backup_url_seen(&url);
+                        let detail = format!("{e:#}");
+                        crate::logger::log_sync(&format!("V1 BackupReady FAIL: {detail}"));
+                        let err_note = format!("⚠️ Lỗi đồng bộ gói ({file_name}): {detail}");
                         crate::history_sync::set_last_mobile_sync_status(Some(err_note.clone()));
                         if session_matches_active(&s) {
                             let _ = gui_tx.send(GuiEvent::StatusUpdate(err_note));
@@ -374,12 +392,28 @@ pub(super) async fn handle_mobile_sync_controls(
                 {
                     continue;
                 }
+                crate::history_sync::mark_v1_responded();
+                crate::history_sync::touch_mobile_sync_activity();
                 crate::logger::log_sync(&format!("V1 phone status: {status:?}"));
-                if let MobileSyncV1Status::Failed(code) = status {
-                    let note = format!("⚠️ Lỗi đồng bộ V1 từ điện thoại (mã {code})");
-                    crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
-                    let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
-                    ctx.request_repaint();
+                match status {
+                    MobileSyncV1Status::Active => {
+                        let note = "📲 Điện thoại đang nén và chuẩn bị gói tin nhắn V1…".to_string();
+                        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                        let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
+                        ctx.request_repaint();
+                    }
+                    MobileSyncV1Status::Idle => {
+                        let note = "📱 Zalo trên điện thoại đang tạm nghỉ — hãy giữ màn hình Zalo trên điện thoại mở để tiếp tục đồng bộ…".to_string();
+                        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                        let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
+                        ctx.request_repaint();
+                    }
+                    MobileSyncV1Status::Failed(code) => {
+                        let note = format!("⚠️ Lỗi đồng bộ V1 từ điện thoại (mã {code})");
+                        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                        let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
+                        ctx.request_repaint();
+                    }
                 }
             }
             crate::chat::MobileSyncControlEvent::SyncV2Error {
@@ -6253,10 +6287,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             use std::sync::atomic::Ordering;
                             if crate::history_sync::PHONE_SYNC_RUNNING.swap(true, Ordering::SeqCst)
                             {
-                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
-                                    "⚠️ Tiến trình đồng bộ tin nhắn đang chạy ngầm, vui lòng chờ trong giây lát…".into(),
-                                ));
-                                egui_ctx.request_repaint();
+                                if send_phone_prompt {
+                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                        "⚠️ Tiến trình đồng bộ tin nhắn đang chạy ngầm, vui lòng chờ trong giây lát…".into(),
+                                    ));
+                                    egui_ctx.request_repaint();
+                                }
                                 continue;
                             }
                             crate::history_sync::PHONE_SYNC_CANCEL.store(false, Ordering::Relaxed);
@@ -6277,6 +6313,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let _ = gui_tx_prog.send(GuiEvent::PhoneSyncProgress {
                                             progress,
                                             status,
+                                            phone_requested: send_phone_prompt,
                                         });
                                         ctx_prog.request_repaint();
                                     },
@@ -6284,15 +6321,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 let cancelled = crate::history_sync::PHONE_SYNC_CANCEL
                                     .load(Ordering::Relaxed);
-                                // Read while PHONE_SYNC_RUNNING is still set: a new run clears
-                                // this global as soon as it starts.
-                                let phone_error = crate::history_sync::last_phone_sync_error();
+                                let phone_error = if send_phone_prompt {
+                                    crate::history_sync::last_phone_sync_error()
+                                } else {
+                                    None
+                                };
                                 if session_matches_active(&s) {
                                     match res {
                                         Ok(report) => {
                                             let _ = gui_tx_clone.send(GuiEvent::PhoneSyncFinished {
                                                 threads,
                                                 added: report.added,
+                                                phone_added: report.phone_added,
+                                                cloud_added: report.cloud_added,
+                                                phone_requested: report.phone_requested,
+                                                phone_transport: report.phone_transport,
                                                 active_threads: report.active_threads,
                                                 cancelled,
                                                 error: None,
@@ -6304,6 +6347,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let _ = gui_tx_clone.send(GuiEvent::PhoneSyncFinished {
                                                 threads,
                                                 added: 0,
+                                                phone_added: 0,
+                                                cloud_added: 0,
+                                                phone_requested: send_phone_prompt,
+                                                phone_transport: crate::history_sync::PhoneSyncTransport::None,
                                                 active_threads: 0,
                                                 cancelled,
                                                 error: Some(e.to_string()),

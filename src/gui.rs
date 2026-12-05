@@ -920,14 +920,19 @@ pub enum GuiEvent {
     PhoneSyncProgress {
         progress: f32,
         status: String,
+        phone_requested: bool,
     },
     PhoneSyncFinished {
         threads: Vec<Thread>,
         added: usize,
+        phone_added: usize,
+        cloud_added: usize,
+        phone_requested: bool,
+        phone_transport: crate::history_sync::PhoneSyncTransport,
         active_threads: usize,
         cancelled: bool,
         error: Option<String>,
-        /// Why the phone (Sync V2) step could not start, captured by the worker for this run.
+        /// Why the phone sync step failed, captured by the worker for this run.
         phone_error: Option<String>,
         warnings: Vec<String>,
     },
@@ -1072,10 +1077,15 @@ pub enum GuiEvent {
     ForgotLockSignedOut,
 }
 
-/// Summary shown when phone sync ends. `phone_error` explains why the phone step
-/// could not start (e.g. Zalo PC missing) while the Cloud/group phases still ran.
-fn phone_sync_completion_message(
+/// Summary shown when phone/cloud sync ends, cleanly separating phone-imported counts
+/// from Cloud/Group counts and suppressing misleading notes on Cloud-only runs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn phone_sync_completion_message(
     added: usize,
+    phone_added: usize,
+    cloud_added: usize,
+    phone_requested: bool,
+    phone_transport: crate::history_sync::PhoneSyncTransport,
     active_threads: usize,
     cancelled: bool,
     error: Option<&str>,
@@ -1085,20 +1095,32 @@ fn phone_sync_completion_message(
     if let Some(err) = error {
         return format!("⚠️ Đồng bộ thất bại: {err}");
     }
-    let prefix = crate::history_sync::sync_outcome_label(
-        added,
-        cancelled,
-        phone_error.is_some() || !warnings.is_empty(),
-    );
-    let phone_note = match phone_error {
-        Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
-        None => "Chưa có thống kê riêng xác nhận lịch sử nhận từ điện thoại.".to_string(),
+    let partial = (phone_requested && phone_error.is_some()) || !warnings.is_empty();
+    let prefix = crate::history_sync::sync_outcome_label(added, cancelled, partial);
+    let source_summary = if phone_requested {
+        let transport_tag = match phone_transport {
+            crate::history_sync::PhoneSyncTransport::V1 => " (V1)",
+            crate::history_sync::PhoneSyncTransport::V2 => " (V2)",
+            crate::history_sync::PhoneSyncTransport::None => "",
+        };
+        format!(
+            "{phone_added} tin từ điện thoại{transport_tag}, {cloud_added} tin từ Cloud/Nhóm ({active_threads} hội thoại có tin nhắn)"
+        )
+    } else {
+        format!("{cloud_added} tin mới từ Cloud/Nhóm ({active_threads} hội thoại có tin nhắn)")
+    };
+    let phone_note = if phone_requested {
+        phone_error
+            .map(|err| format!(" Không đồng bộ được từ điện thoại: {err}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
     let warning_note = warnings
         .first()
-        .map(|first| format!(" · {} lỗi tải dữ liệu (vd. {first})", warnings.len()))
+        .map(|first| format!(" · {} cảnh báo (vd. {first})", warnings.len()))
         .unwrap_or_default();
-    format!("{prefix}: {added} tin mới (tổng hợp, chưa tách nguồn), {active_threads} hội thoại có tin nhắn. {phone_note}{warning_note}")
+    format!("{prefix}: {source_summary}.{phone_note}{warning_note}")
 }
 
 #[derive(Debug, Clone)]
@@ -6335,14 +6357,24 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                 }
-                GuiEvent::PhoneSyncProgress { progress, status } => {
-                    self.phone_sync_progress = progress;
-                    self.phone_sync_status = status.clone();
+                GuiEvent::PhoneSyncProgress {
+                    progress,
+                    status,
+                    phone_requested,
+                } => {
+                    if phone_requested {
+                        self.phone_sync_progress = progress;
+                        self.phone_sync_status = status.clone();
+                    }
                     self.status_msg = status;
                 }
                 GuiEvent::PhoneSyncFinished {
                     threads,
                     added,
+                    phone_added,
+                    cloud_added,
+                    phone_requested,
+                    phone_transport,
                     active_threads,
                     cancelled,
                     error,
@@ -6395,15 +6427,23 @@ impl ZaloGuiApp {
                     }
                     let msg = phone_sync_completion_message(
                         added,
+                        phone_added,
+                        cloud_added,
+                        phone_requested,
+                        phone_transport,
                         active_threads,
                         cancelled,
                         error.as_deref(),
                         phone_error.as_deref(),
                         &warnings,
                     );
-                    self.phone_sync_status = msg.clone();
+                    if phone_requested || error.is_some() {
+                        self.phone_sync_status = msg.clone();
+                    }
                     self.status_msg = msg.clone();
-                    self.show_toast(msg);
+                    if phone_requested || added > 0 || error.is_some() || !warnings.is_empty() {
+                        self.show_toast(msg);
+                    }
                 }
                 GuiEvent::MessagePinResult {
                     thread_id,
@@ -8987,5 +9027,59 @@ mod tray_bubble_tests {
         assert_eq!(p.sender_name, "Alice");
         assert!(p.preview_text.contains("Xin chào"));
         assert_eq!(banners.len(), 1);
+    }
+
+    #[test]
+    fn phone_sync_completion_message_separates_sources_and_omits_stale_notes() {
+        use crate::history_sync::PhoneSyncTransport;
+
+        let v1_ok = phone_sync_completion_message(
+            520,
+            500,
+            20,
+            true,
+            PhoneSyncTransport::V1,
+            42,
+            false,
+            None,
+            None,
+            &[],
+        );
+        assert!(v1_ok.contains("500 tin từ điện thoại (V1)"));
+        assert!(v1_ok.contains("20 tin từ Cloud/Nhóm"));
+        assert!(!v1_ok.contains("Chưa có thống kê riêng"));
+        assert!(!v1_ok.contains("chưa tách nguồn"));
+
+        let v1_fail = phone_sync_completion_message(
+            120,
+            0,
+            120,
+            true,
+            PhoneSyncTransport::V1,
+            15,
+            false,
+            None,
+            Some("⚠️ Lỗi đồng bộ gói (sample.db.crypt): timed out"),
+            &[],
+        );
+        assert!(v1_fail.starts_with("Đồng bộ chưa đầy đủ:"));
+        assert!(v1_fail.contains("Không đồng bộ được từ điện thoại:"));
+        assert!(!v1_fail.contains("Sync V2"));
+
+        let cloud_only = phone_sync_completion_message(
+            35,
+            0,
+            35,
+            false,
+            PhoneSyncTransport::None,
+            10,
+            false,
+            None,
+            Some("stale error should be ignored"),
+            &[],
+        );
+        assert!(cloud_only.contains("35 tin mới từ Cloud/Nhóm"));
+        assert!(!cloud_only.contains("điện thoại"));
+        assert!(!cloud_only.contains("stale error"));
     }
 }

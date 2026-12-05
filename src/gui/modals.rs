@@ -2767,9 +2767,18 @@ impl ZaloGuiApp {
                                                         }
                                                         if !self.phone_sync_status.is_empty() {
                                                             ui.add_space(6.0);
+                                                            let is_err = self.phone_sync_status.contains("⚠️")
+                                                                || self.phone_sync_status.contains("thất bại")
+                                                                || self.phone_sync_status.contains("chưa đầy đủ")
+                                                                || self.phone_sync_status.contains("Không thể");
+                                                            let status_color = if is_err {
+                                                                pal.danger
+                                                            } else {
+                                                                pal.text_secondary
+                                                            };
                                                             ui.label(
                                                                 RichText::new(&self.phone_sync_status)
-                                                                    .color(pal.text_secondary)
+                                                                    .color(status_color)
                                                                     .size(12.0),
                                                             );
                                                         }

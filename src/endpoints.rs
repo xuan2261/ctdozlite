@@ -47,6 +47,9 @@ pub const FRIEND_BOARD: &str = "https://friendboard-wpa.chat.zalo.me";
 /// Legacy board host (`apiBoardDomain`); kept as a fallback for `/api/board/pin`.
 pub const BOARD: &str = "https://board-wpa.chat.zalo.me";
 
+/// Zalo ID lookup host for `/api/znoise` (mobile sync V1/V2 thread and sender ID mapping).
+pub const ZWID: &str = "https://zwid.api.zalo.me";
+
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {
     SERVICE_MAP_V3

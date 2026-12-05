@@ -636,6 +636,77 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
     Ok(builder.build()?)
 }
 
+/// Build an HTTP client for large streaming downloads (mobile sync containers, V2 batches)
+/// that enforces a per-chunk `read_timeout` instead of a fixed 35-second total request cap.
+fn build_download_http_client(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+    connect_timeout: std::time::Duration,
+    read_timeout: std::time::Duration,
+) -> Result<Client> {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
+    default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
+    let mut builder = Client::builder()
+        .cookie_provider(Arc::clone(jar))
+        .default_headers(default_headers)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
+        );
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(norm) = normalize_proxy_url(raw_proxy)? {
+            let mut proxy = reqwest::Proxy::all(&norm)?;
+            if let Ok(parsed) = reqwest::Url::parse(&norm) {
+                let user = parsed.username();
+                if !user.is_empty() {
+                    let pass = parsed.password().unwrap_or("");
+                    proxy = proxy.basic_auth(user, pass);
+                }
+            }
+            builder = builder.proxy(proxy);
+        }
+    }
+    Ok(builder.build()?)
+}
+
+/// Return `true` when `url` is an HTTPS URL on an official Zalo or ZDN CDN host
+/// eligible to receive session authentication cookies (`zpw_sek`, `zpw_uin`).
+pub fn is_trusted_zalo_download_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    ["zalo.me", "zaloapp.com", "zdn.vn", "zadn.vn"]
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+}
+
+impl Session {
+    /// Build a session-aware download client reusing cookies and proxy settings with a
+    /// per-chunk `read_timeout` and no short total transfer deadline.
+    pub fn build_download_client(
+        &self,
+        connect_timeout: std::time::Duration,
+        read_timeout: std::time::Duration,
+    ) -> Result<Client> {
+        build_download_http_client(
+            &self.jar,
+            self.proxy_url.as_deref(),
+            connect_timeout,
+            read_timeout,
+        )
+    }
+}
+
 /// `error_code` values Zalo answers when the stored credentials are no longer usable.
 pub const AUTH_ERROR_CODES: &[i64] = &[600, -102];
 
