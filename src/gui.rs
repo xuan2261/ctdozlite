@@ -988,6 +988,13 @@ pub enum GuiEvent {
         text: String,
         account_uin: String,
     },
+    /// Completion result for an off-thread `WorkerCmd::ImportHistory` run.
+    HistoryImportFinished {
+        account_uin: String,
+        db_path: String,
+        result: Result<crate::store::ImportReport, String>,
+        hydrated_threads: Vec<Thread>,
+    },
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
     AccountSwitched {
@@ -5346,9 +5353,13 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                     if recalled_outgoing {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.mark_outgoing_recalled(&thread_id, &msg_id, ts);
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::MarkOutgoingRecalled {
+                                account_uin: self.user_uin.clone(),
+                                thread_id,
+                                msg_id,
+                                ts,
+                            });
                         }
                         self.status_msg = "Đã thu hồi tin nhắn với mọi người".into();
                         self.show_toast("Đã thu hồi tin nhắn với mọi người");
@@ -5953,6 +5964,79 @@ impl ZaloGuiApp {
                         continue;
                     }
                     self.status_msg = text;
+                }
+                GuiEvent::HistoryImportFinished {
+                    account_uin,
+                    db_path,
+                    result,
+                    hydrated_threads,
+                } => {
+                    if account_uin != self.user_uin {
+                        continue;
+                    }
+                    match result {
+                        Ok(summary) => {
+                            let prev_selected = self.threads.get(self.selected_thread_index).cloned();
+                            let live_ids: HashSet<String> = self
+                                .threads
+                                .iter()
+                                .filter(|u| !u.id.is_empty() && u.id != "0")
+                                .map(|u| u.id.clone())
+                                .collect();
+                            for mut incoming in hydrated_threads {
+                                crate::text_normalize::normalize_thread_text(&mut incoming);
+                                self.history_reached_start.remove(&incoming.id);
+                                self.hydrated_threads.remove(&incoming.id);
+                                if let Some(existing) =
+                                    self.threads.iter_mut().find(|t| t.id == incoming.id)
+                                {
+                                    crate::chat::merge_thread_into(existing, incoming, false);
+                                } else {
+                                    self.threads.push(incoming);
+                                }
+                            }
+                            crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
+                            if let Some(prev) = prev_selected {
+                                if let Some(idx) = self.threads.iter().position(|t| t.id == prev.id)
+                                {
+                                    self.selected_thread_index = idx;
+                                } else if let Some(idx) = self.threads.iter().position(|t| {
+                                    crate::chat::threads_represent_same_contact(t, &prev)
+                                }) {
+                                    self.selected_thread_index = idx;
+                                }
+                            }
+                            if self.selected_thread_index >= self.threads.len() {
+                                self.selected_thread_index = self.threads.len().saturating_sub(1);
+                            }
+                            if !self.reaction_inbox.is_empty() {
+                                for t in self.threads.iter_mut() {
+                                    self.reaction_inbox.apply_to(&mut t.messages);
+                                }
+                            }
+                            self.refresh_vanish_watch();
+                            let mut toast = format!(
+                                "✅ Đã nhập {} tin nhắn từ {} hội thoại vào {db_path}",
+                                summary.messages_imported, summary.threads_imported
+                            );
+                            if summary.skipped_duplicates > 0 {
+                                toast.push_str(&format!(
+                                    " (bỏ qua {} trùng)",
+                                    summary.skipped_duplicates
+                                ));
+                            }
+                            if summary.rejected_records > 0 {
+                                toast.push_str(&format!(
+                                    " (từ chối {} bản ghi lỗi)",
+                                    summary.rejected_records
+                                ));
+                            }
+                            self.show_toast(toast);
+                        }
+                        Err(e) => {
+                            self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
+                        }
+                    }
                 }
                 GuiEvent::GroupNoteLoaded { thread_id, uin, note, watch, error } => {
                     self.group_note_loading.remove(&thread_id);

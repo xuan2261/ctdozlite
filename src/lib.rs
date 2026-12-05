@@ -14,6 +14,8 @@ pub mod feed;
 pub mod friend_status;
 pub mod gui;
 pub mod history_sync;
+/// Plaintext JSON/JSONL intermediate history import adapter.
+pub mod jsonl_import;
 pub mod logger;
 pub mod login;
 pub mod media;

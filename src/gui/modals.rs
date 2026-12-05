@@ -2812,7 +2812,7 @@ impl ZaloGuiApp {
                                                 ui.vertical(|ui| {
                                                     ui.set_min_width(card_w);
                                                     ui.set_max_width(card_w);
-                                                    ui.label(RichText::new("Nhập dữ liệu tin nhắn từ file sao lưu (.db, .sqlite, .json) hoặc thư mục dữ liệu Zalo mà không làm mất tin nhắn hiện có.").color(pal.text_secondary).size(12.2));
+                                                    ui.label(RichText::new("Nhập dữ liệu tin nhắn từ file sao lưu (.db, .sqlite, .json, .jsonl) hoặc thư mục xuất/dữ liệu Zalo mà không làm mất tin nhắn hiện có.").color(pal.text_secondary).size(12.2));
                                                     ui.add_space(10.0);
                                                     ui.horizontal_wrapped(|ui| {
                                                         if settings_btn_secondary(ui, "Chọn file sao lưu để nhập…", pal).clicked() {
@@ -5320,24 +5320,14 @@ impl ZaloGuiApp {
 
         if pick_migrate_file {
             if let Some(src_path) = super::attachments::pick_single_file() {
-                let db_path = crate::store::db_path_for_account(&self.user_uin);
-                match crate::store::import_history_from_path(&src_path, &db_path) {
-                    Ok(summary) => {
-                        let t_cnt = summary.threads_imported;
-                        let m_cnt = summary.messages_imported;
-                        crate::store::load_history_into_threads(
-                            &db_path,
-                            &mut self.threads,
-                            crate::store::MessageStore::PRELOAD_MSGS,
-                        );
-                        self.persist_threads_async();
-                        self.show_toast(format!(
-                            "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                        ));
-                    }
-                    Err(e) => {
-                        self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                    }
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::ImportHistory {
+                        src_path,
+                        account_uin: self.user_uin.clone(),
+                    });
+                    self.show_toast("⏳ Đang nhập lịch sử tin nhắn ở nền…");
+                } else {
+                    self.show_toast("⚠️ Không thể khởi chạy tác vụ nhập lịch sử.");
                 }
             }
         }
@@ -5345,24 +5335,14 @@ impl ZaloGuiApp {
         if pick_migrate_dir {
             match pick_native_folder_dialog_result("Chọn thư mục dữ liệu Zalo để nhập") {
                 FolderPick::Picked(src_dir) => {
-                    let db_path = crate::store::db_path_for_account(&self.user_uin);
-                    match crate::store::import_history_from_path(&src_dir, &db_path) {
-                        Ok(summary) => {
-                            let t_cnt = summary.threads_imported;
-                            let m_cnt = summary.messages_imported;
-                            crate::store::load_history_into_threads(
-                                &db_path,
-                                &mut self.threads,
-                                crate::store::MessageStore::PRELOAD_MSGS,
-                            );
-                            self.persist_threads_async();
-                            self.show_toast(format!(
-                                "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                            ));
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                        }
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::ImportHistory {
+                            src_path: src_dir,
+                            account_uin: self.user_uin.clone(),
+                        });
+                        self.show_toast("⏳ Đang nhập lịch sử tin nhắn ở nền…");
+                    } else {
+                        self.show_toast("⚠️ Không thể khởi chạy tác vụ nhập lịch sử.");
                     }
                 }
                 FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),

@@ -27,7 +27,7 @@ jobs:
       - name: Native camera regressions
         run: cargo test --locked --manifest-path crates/native-video-capture/Cargo.toml
       - name: Backup integrity and history regressions
-        run: cargo test --locked --test history_pagination_regressions
+        run: cargo test --locked --test history_pagination_regressions --test jsonl_import_regressions
       - name: Windows Rust tests
         run: cargo test --locked
       - name: Build portable candidate

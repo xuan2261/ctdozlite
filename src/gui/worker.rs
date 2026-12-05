@@ -748,6 +748,18 @@ pub enum WorkerCmd {
     SwitchAccount {
         target_uin: String,
     },
+    /// Import message history from a file or directory off the UI thread (INV-3).
+    ImportHistory {
+        src_path: std::path::PathBuf,
+        account_uin: String,
+    },
+    /// Persist an outgoing recall tombstone in SQLite off the UI thread (INV-3).
+    MarkOutgoingRecalled {
+        account_uin: String,
+        thread_id: String,
+        msg_id: String,
+        ts: i64,
+    },
 }
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
@@ -2120,6 +2132,105 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 &egui_ctx,
                             )
                             .await;
+                        }
+                        WorkerCmd::ImportHistory {
+                            src_path,
+                            account_uin,
+                        } => {
+                            static HISTORY_IMPORT_RUNNING: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            struct HistoryImportGuard;
+                            impl Drop for HistoryImportGuard {
+                                fn drop(&mut self) {
+                                    HISTORY_IMPORT_RUNNING
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            if HISTORY_IMPORT_RUNNING
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                )
+                                .is_err()
+                            {
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                    "⏳ Đang có một tác vụ nhập lịch sử chạy nền, vui lòng đợi hoàn tất…".into(),
+                                ));
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                            let _guard = HistoryImportGuard;
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let _running_guard = _guard;
+                                let db_path = crate::store::db_path_for_account(&account_uin);
+                                let db_for_task = db_path.clone();
+                                let uin_for_task = account_uin.clone();
+                                let outcome = tokio::task::spawn_blocking(move || {
+                                    let expected = (!uin_for_task.trim().is_empty())
+                                        .then_some(uin_for_task.as_str());
+                                    let report = crate::store::import_history_from_path_for_account(
+                                        &src_path,
+                                        &db_for_task,
+                                        expected,
+                                    )?;
+                                    let mut hydrated = Vec::new();
+                                    let store = crate::store::MessageStore::open(&db_for_task)?;
+                                    store.hydrate_threads(
+                                        &mut hydrated,
+                                        crate::store::MessageStore::PRELOAD_MSGS,
+                                    )?;
+                                    Ok::<_, anyhow::Error>((report, hydrated))
+                                })
+                                .await;
+
+                                let (result, hydrated_threads) = match outcome {
+                                    Ok(Ok((report, threads))) => (Ok(report), threads),
+                                    Ok(Err(e)) => (Err(e.to_string()), Vec::new()),
+                                    Err(e) => (
+                                        Err(format!("Tác vụ nhập lịch sử bị gián đoạn: {e}")),
+                                        Vec::new(),
+                                    ),
+                                };
+                                let _ = gui_tx_clone.send(GuiEvent::HistoryImportFinished {
+                                    account_uin,
+                                    db_path,
+                                    result,
+                                    hydrated_threads,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::MarkOutgoingRecalled {
+                            account_uin,
+                            thread_id,
+                            msg_id,
+                            ts,
+                        } => {
+                            tokio::task::spawn_blocking(move || {
+                                let db = crate::store::db_path_for_account(&account_uin);
+                                match crate::store::MessageStore::open(&db) {
+                                    Ok(mut st) => {
+                                        if let Err(e) =
+                                            st.mark_outgoing_recalled(&thread_id, &msg_id, ts)
+                                        {
+                                            crate::logger::log_error(
+                                                "store::mark_outgoing_recalled",
+                                                &e.to_string(),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        crate::logger::log_error(
+                                            "store::mark_outgoing_recalled",
+                                            &e.to_string(),
+                                        );
+                                    }
+                                }
+                            });
                         }
                         WorkerCmd::SwitchAccount { target_uin } => {
                             // A login left pending by "add account" must not sign in

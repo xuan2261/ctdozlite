@@ -199,6 +199,21 @@ impl MessageStore {
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
 
+    /// Highest SQLite `PRAGMA user_version` supported by this build.
+    pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+    /// Refuse to open a database created by a newer schema version (`database-and-migrations.md` §6).
+    fn ensure_supported_schema_version(conn: &Connection) -> Result<i64> {
+        let user_ver = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+        if user_ver > Self::CURRENT_SCHEMA_VERSION {
+            anyhow::bail!(
+                "Cơ sở dữ liệu lịch sử dùng phiên bản schema mới hơn ({user_ver} > {}). Vui lòng cập nhật ứng dụng trước khi mở.",
+                Self::CURRENT_SCHEMA_VERSION
+            );
+        }
+        Ok(user_ver)
+    }
+
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
     /// bảng → các hàm đọc trả rỗng thay vì chờ `ALTER TABLE`.
@@ -208,6 +223,8 @@ impl MessageStore {
         } else {
             Connection::open(path)?
         };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+        Self::ensure_supported_schema_version(&conn)?;
         Self::configure_connection(&conn);
         Ok(Self { conn })
     }
@@ -218,10 +235,10 @@ impl MessageStore {
     /// rollback-journal mode those reads waited out the full busy timeout and froze
     /// the window for seconds at a time during a first sync.
     fn configure_connection(conn: &Connection) {
-        // Best effort: switching the journal needs a lock another writer may hold, and
-        // the mode is persistent, so a later open applies it. `:memory:` stays "memory".
-        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        );
     }
 
      /// Open SQLite database at `path` and initialize table schemas and indices if absent.
@@ -231,6 +248,8 @@ impl MessageStore {
         } else {
             Connection::open(path)?
         };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+        let user_ver = Self::ensure_supported_schema_version(&conn)?;
         Self::configure_connection(&conn);
 
         conn.execute_batch(
@@ -274,7 +293,6 @@ impl MessageStore {
         Self::ensure_edit_history_schema(&conn)?;
         // Per-thread mini script workspace: bảng thread_scripts + thread_data + logs.
         Self::ensure_script_schema(&conn)?;
-        let user_ver = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         if user_ver < 1 {
             conn.execute_batch(
                 "BEGIN;
@@ -1458,7 +1476,7 @@ impl MessageStore {
                 || msg.msg_type == "undo");
         if rows == 0 {
             if is_tombstone {
-                let _ = self.conn.execute(
+                self.conn.execute(
                     "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4 WHERE msg_id = ?3 AND thread_id = ?5",
                     params![
                         VANISH_TOMBSTONE_JSON,
@@ -1467,7 +1485,7 @@ impl MessageStore {
                         msg.text,
                         msg.thread_id,
                     ],
-                );
+                )?;
             } else if is_incoming_undo {
                 let _ = self.conn.execute(
                     "UPDATE messages
@@ -1536,33 +1554,87 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Insert an imported historical message strictly without modifying any existing row.
+    ///
+    /// Uses `INSERT OR IGNORE` so importing an external JSON/JSONL backup never overwrites
+    /// richer live metadata, reactions, edits, or vanish/recall tombstones already stored.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite insert fails.
+    pub fn insert_imported_message(&mut self, msg: &StoredMessage) -> Result<bool> {
+        let rows = self.conn.execute(
+            "INSERT OR IGNORE INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                msg.msg_id,
+                msg.thread_id,
+                msg.sender_id,
+                msg.sender_name,
+                msg.text,
+                msg.msg_type,
+                msg.ts,
+                if msg.is_outgoing { 1 } else { 0 },
+                msg.raw_json,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Delete a message from local SQLite store when user selects "Xóa chỉ ở phía tôi".
+    ///
+    /// Scopes deletion by `thread_id` whenever present and never falls through from a
+    /// `msg_id` match to a broad `(thread_id, ts)` delete that could remove same-millisecond
+    /// siblings.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite delete statement fails.
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
-        if !msg_id.is_empty() {
-            let _ = self
-                .conn
-                .execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id]);
-        }
-        if ts > 0 && !thread_id.is_empty() {
-            let _ = self.conn.execute(
+        if !msg_id.is_empty() && !thread_id.is_empty() {
+            self.conn.execute(
+                "DELETE FROM messages WHERE msg_id = ?1 AND thread_id = ?2",
+                params![msg_id, thread_id],
+            )?;
+        } else if !msg_id.is_empty() {
+            self.conn
+                .execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
+        } else if ts > 0 && !thread_id.is_empty() {
+            self.conn.execute(
                 "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
                 params![thread_id, ts],
-            );
+            )?;
         }
         Ok(())
     }
 
+    /// Mark an outgoing message as recalled in SQLite, scoped to `thread_id` and `is_outgoing = 1`.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite update statement fails.
     pub fn mark_outgoing_recalled(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
-        if !msg_id.is_empty() {
-            let _ = self.conn.execute(
-                "UPDATE messages SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}' WHERE msg_id = ?1",
+        if !msg_id.is_empty() && !thread_id.is_empty() {
+            self.conn.execute(
+                "UPDATE messages
+                 SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
+                 WHERE msg_id = ?1 AND thread_id = ?2 AND is_outgoing = 1
+                   AND raw_json NOT LIKE '%\"vanished\":true%'",
+                params![msg_id, thread_id],
+            )?;
+        } else if !msg_id.is_empty() {
+            self.conn.execute(
+                "UPDATE messages
+                 SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
+                 WHERE msg_id = ?1 AND is_outgoing = 1
+                   AND raw_json NOT LIKE '%\"vanished\":true%'",
                 params![msg_id],
-            );
+            )?;
         } else if ts > 0 && !thread_id.is_empty() {
-            let _ = self.conn.execute(
-                "UPDATE messages SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}' WHERE thread_id = ?1 AND ts = ?2",
+            self.conn.execute(
+                "UPDATE messages
+                 SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
+                 WHERE thread_id = ?1 AND ts = ?2 AND is_outgoing = 1
+                   AND raw_json NOT LIKE '%\"vanished\":true%'",
                 params![thread_id, ts],
-            );
+            )?;
         }
         Ok(())
     }
@@ -1702,7 +1774,7 @@ impl MessageStore {
                      THEN 1
                      ELSE threads.contact_name
                  END,
-                 is_group = excluded.is_group,
+                 is_group = MAX(COALESCE(threads.is_group, 0), excluded.is_group),
                  last_ts = MAX(COALESCE(last_ts, 0), excluded.last_ts),
                  vanish_duration_sec = CASE
                      WHEN ?5 < 0 THEN threads.vanish_duration_sec
@@ -2075,7 +2147,11 @@ impl MessageStore {
         // (msg_id, thread_id) row in the database into a HashMap on each call. One transaction
         // around them: in autocommit every SELECT takes and drops the file lock, ~50 µs on
         // Windows, which made 62k lookups cost 3 s.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
@@ -2086,7 +2162,9 @@ impl MessageStore {
             loaded_count += added;
         }
         drop(owner_of);
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         crate::chat::deduplicate_threads(threads, None);
         Ok(loaded_count)
     }
@@ -2119,13 +2197,19 @@ impl MessageStore {
             merge_stored_read_point(&mut thread.unread, &st.last_read_msg_id);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
         let (raw_rows, _) = self.hydrate_thread_messages(thread, limit, &mut owner_of)?;
         drop(owner_of);
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(raw_rows)
     }
 
@@ -2551,8 +2635,20 @@ impl From<&ChatMessage> for StoredMessage {
             "chat.sticker".to_string()
         } else {
             match m.kind {
+                crate::message_model::MessageKind::Photo => "chat.photo".to_string(),
+                crate::message_model::MessageKind::Video => "chat.video.msg".to_string(),
+                crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
+                crate::message_model::MessageKind::Sticker => "chat.sticker".to_string(),
+                crate::message_model::MessageKind::File => "share.file".to_string(),
+                crate::message_model::MessageKind::Link => "chat.recommended".to_string(),
+                crate::message_model::MessageKind::Location => "chat.location.new".to_string(),
+                crate::message_model::MessageKind::Contact => "chat.contact".to_string(),
+                crate::message_model::MessageKind::Gif => "chat.gif".to_string(),
+                crate::message_model::MessageKind::Recall => "chat.undo".to_string(),
+                crate::message_model::MessageKind::System => "chat.system".to_string(),
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
+                crate::message_model::MessageKind::Delete => "chat.delete".to_string(),
                 _ => "chat.text".to_string(),
             }
         };
@@ -2775,16 +2871,54 @@ pub struct ImportReport {
     pub threads_imported: usize,
     pub messages_imported: usize,
     pub sources_read: Vec<String>,
+    #[serde(default)]
+    pub skipped_duplicates: usize,
+    #[serde(default)]
+    pub rejected_records: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
-/// Import / migrate message history from an existing SQLite database (`.db`/`.sqlite`),
-/// a JSON backup (`threads_cache.json` or export JSON), or a directory containing them (#9).
+/// Import / migrate message history from a SQLite database (`.db`/`.sqlite`),
+/// CTDOZLite JSON backup, plaintext JSONL export (`.jsonl`, export directory, or
+/// plaintext backup JSONL directory), or Zalo data directory (#9).
+///
+/// # Errors
+/// Returns an error when the path does not exist, fails validation, mismatches
+/// the account, or yields zero readable sources.
 pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Result<ImportReport> {
+    import_history_from_path_for_account(src, dst_db_path, None)
+}
+
+/// Account-scoped variant of [`import_history_from_path`] that validates account
+/// ownership when source metadata (such as `index.json.account`) carries one.
+///
+/// # Errors
+/// Returns an error when the source is missing, mismatches `expected_account_uin`,
+/// contains unreadable encrypted/binary data without a supported plaintext export,
+/// or fails SQLite persistence.
+pub fn import_history_from_path_for_account(
+    src: &std::path::Path,
+    dst_db_path: &str,
+    expected_account_uin: Option<&str>,
+) -> Result<ImportReport> {
     if !src.exists() {
         anyhow::bail!("Đường dẫn nguồn không tồn tại: {}", src.display());
     }
     let mut dst = MessageStore::open(dst_db_path)?;
     let mut report = ImportReport::default();
+
+    if let Some(jsonl_src) = crate::jsonl_import::detect_jsonl_source(src)? {
+        crate::jsonl_import::import_jsonl_source(
+            &jsonl_src,
+            &mut dst,
+            expected_account_uin,
+            &mut report,
+        )?;
+        return Ok(report);
+    }
+
+    let has_native_prod = src.is_dir() && src.join("Database").join("_production").is_dir();
 
     let mut files_to_import = Vec::new();
     if src.is_dir() {
@@ -2818,9 +2952,9 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         files_to_import.push(src.to_path_buf());
     }
 
-    if files_to_import.is_empty() {
+    if files_to_import.is_empty() && !has_native_prod {
         anyhow::bail!(
-            "Không tìm thấy tệp dữ liệu lịch sử (.db, .sqlite, .json) trong {}",
+            "Không tìm thấy tệp dữ liệu lịch sử (.db, .sqlite, .json, .jsonl) trong {}",
             src.display()
         );
     }
@@ -2835,17 +2969,51 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         }
         let bytes = std::fs::read(&file_path)?;
         if bytes.starts_with(b"SQLite format 3") {
-            let src_store = MessageStore::open(file_path.to_string_lossy().as_ref())?;
-            let src_threads = src_store.all_threads().unwrap_or_default();
+            let src_conn = Connection::open_with_flags(
+                &file_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let has_messages_table = src_conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+                    [],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if !has_messages_table {
+                continue;
+            }
+            let src_threads: Vec<StoredThread> = src_conn
+                .prepare("SELECT thread_id, name, is_group, last_ts FROM threads")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |row| {
+                        let is_grp: i64 = row.get(2).unwrap_or(0);
+                        Ok(StoredThread {
+                            thread_id: row.get(0)?,
+                            name: row.get(1).unwrap_or_default(),
+                            is_group: is_grp != 0,
+                            last_ts: row.get(3).unwrap_or(0),
+                            vanish_duration_sec: 0,
+                            vanish_started_at_sec: 0,
+                            last_read_msg_id: String::new(),
+                        })
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
             dst.conn.execute_batch("BEGIN")?;
-            let step = (|| -> Result<(usize, usize)> {
+            let step = (|| -> Result<(usize, usize, usize)> {
                 let mut t_cnt = 0;
                 let mut m_cnt = 0;
+                let mut dup_cnt = 0;
                 for st in &src_threads {
                     dst.upsert_thread(st)?;
                     t_cnt += 1;
                 }
-                let mut stmt = src_store.conn.prepare(
+                let mut stmt = src_conn.prepare(
                     "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
                      FROM messages ORDER BY ts ASC",
                 )?;
@@ -2865,52 +3033,21 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
                 })?;
                 for r in rows {
                     let sm = r?;
-                    if dst.upsert_message(&sm)? {
+                    if dst.insert_imported_message(&sm)? {
                         m_cnt += 1;
+                    } else {
+                        dup_cnt += 1;
                     }
                 }
-                Ok((t_cnt, m_cnt))
+                Ok((t_cnt, m_cnt, dup_cnt))
             })();
             match step {
-                Ok((tc, mc)) => {
+                Ok((tc, mc, dc)) => {
                     dst.conn.execute_batch("COMMIT")?;
-                    report.threads_imported += tc;
-                    report.messages_imported += mc;
-                    report.sources_read.push(
-                        file_path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into(),
-                    );
-                }
-                Err(e) => {
-                    let _ = dst.conn.execute_batch("ROLLBACK");
-                    return Err(e);
-                }
-            }
-        } else if let Ok(text) = std::str::from_utf8(&bytes) {
-            if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(text) {
-                let added = persist_threads(&mut dst, &threads)?;
-                report.threads_imported += threads.len();
-                report.messages_imported += added;
-                report.sources_read.push(
-                    file_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into(),
-                );
-            } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
-                if let Some(arr) = val.get("threads").and_then(|v| v.as_array()) {
-                    let threads: Vec<Thread> = arr
-                        .iter()
-                        .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                        .collect();
-                    if !threads.is_empty() {
-                        let added = persist_threads(&mut dst, &threads)?;
-                        report.threads_imported += threads.len();
-                        report.messages_imported += added;
+                    if tc > 0 || mc > 0 || dc > 0 {
+                        report.threads_imported += tc;
+                        report.messages_imported += mc;
+                        report.skipped_duplicates += dc;
                         report.sources_read.push(
                             file_path
                                 .file_name()
@@ -2919,6 +3056,42 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
                                 .into(),
                         );
                     }
+                }
+                Err(e) => {
+                    let _ = dst.conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+            let clean_text = text.trim_start_matches('\u{feff}');
+            let parsed_threads: Vec<Thread> =
+                if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(clean_text) {
+                    threads
+                } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean_text) {
+                    val.get("threads")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+            if !parsed_threads.is_empty() {
+                let (tc, added, dups) = import_threads_non_destructive(&mut dst, &parsed_threads)?;
+                if tc > 0 || added > 0 || dups > 0 {
+                    report.threads_imported += tc;
+                    report.messages_imported += added;
+                    report.skipped_duplicates += dups;
+                    report.sources_read.push(
+                        file_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into(),
+                    );
                 }
             }
         } else if bytes.len() >= 4096 {
@@ -2949,7 +3122,75 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         let _ = scan_and_import_zalo_data_dir(src, &mut dst, &mut report);
     }
 
+    if report.sources_read.is_empty()
+        && report.messages_imported == 0
+        && report.skipped_duplicates == 0
+    {
+        if has_native_prod {
+            anyhow::bail!(
+                "Phát hiện thư mục ZaloData gốc (Database/_production), nhưng cơ sở dữ liệu gốc đang mã hóa hoặc không tương thích (nhập 0 tin nhắn). Hãy xuất dữ liệu hợp lệ sang JSON/JSONL trước khi nhập."
+            );
+        }
+        anyhow::bail!(
+            "Không đọc được dữ liệu lịch sử hợp lệ từ nguồn đã chọn (hỗ trợ .db SQLite, .json CTDOZLite, .jsonl hoặc thư mục xuất JSONL)."
+        );
+    }
+
     Ok(report)
+}
+
+/// Non-destructively import threads and messages from a JSON backup without overwriting
+/// existing messages, vanish timers, or read-points.
+fn import_threads_non_destructive(
+    store: &mut MessageStore,
+    threads: &[Thread],
+) -> Result<(usize, usize, usize)> {
+    store.conn.execute_batch("BEGIN")?;
+    let step = (|| -> Result<(usize, usize, usize)> {
+        let mut t_cnt = 0usize;
+        let mut added = 0usize;
+        let mut dups = 0usize;
+        for t in threads {
+            if t.id.trim().is_empty() || t.id == "0" {
+                continue;
+            }
+            let last_ts = t.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+            let st = StoredThread {
+                thread_id: t.id.clone(),
+                name: t.name.clone(),
+                is_group: t.is_group,
+                last_ts,
+                vanish_duration_sec: 0,
+                vanish_started_at_sec: 0,
+                last_read_msg_id: String::new(),
+            };
+            store.upsert_thread(&st)?;
+            t_cnt += 1;
+            for m in t.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+                let mut sm = StoredMessage::from(m);
+                sm.thread_id = t.id.clone();
+                if sm.msg_id.is_empty() {
+                    sm.msg_id = format!("{}_{}", t.id, sm.ts);
+                }
+                if store.insert_imported_message(&sm)? {
+                    added += 1;
+                } else {
+                    dups += 1;
+                }
+            }
+        }
+        Ok((t_cnt, added, dups))
+    })();
+    match step {
+        Ok(counts) => {
+            store.conn.execute_batch("COMMIT")?;
+            Ok(counts)
+        }
+        Err(e) => {
+            let _ = store.conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// Scan a directory for Zalo PC's `Core/Message` database folder and `Index.db`, decrypting and importing them.
@@ -3213,15 +3454,19 @@ fn import_message_table(
 
     dst.conn.execute_batch("BEGIN")?;
     let mut added = 0;
+    let mut dups = 0;
     for m in &msgs {
-        if dst.upsert_message(m)? {
+        if dst.insert_imported_message(m)? {
             added += 1;
+        } else {
+            dups += 1;
         }
     }
     dst.conn.execute_batch("COMMIT")?;
 
     report.threads_imported += 1;
     report.messages_imported += added;
+    report.skipped_duplicates += dups;
     report
         .sources_read
         .push(format!("ZaloPC: {thread_name} ({thread_id})"));
