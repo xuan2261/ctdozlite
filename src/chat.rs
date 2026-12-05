@@ -12106,7 +12106,7 @@ pub enum MobileSyncV1Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MobileSyncControlEvent {
     /// `act == "transfer_after_login"` — carries `temp_key` issued right after QR scan.
-    TransferAfterLogin { temp_key: String },
+    TransferAfterLogin { temp_key: String, imei: String },
     /// `act == "transfer_status"` (`status == 3`) — phone displayed confirmation prompt and is waiting for user tap!
     WaitingConfirmOnPhone { sync_id: String },
     /// `act == "user_confirm"` (`user_action == 1 | 3`) or `transfer_status` (`status == 4 | 5`) — user tapped "Đồng bộ" on their phone!
@@ -12115,12 +12115,17 @@ pub enum MobileSyncControlEvent {
     UserRejected,
     /// `act == "user_confirm"` (`user_action == 2`) or `transfer_status` (`status == 8`) — phone is busy backing up/restoring (`BUSY_RESTORING`).
     MobileBusyRestoring,
-    /// `act == "syncmsg_info"` or `act == "upload_batch"` — phone finished uploading backup package (`url`, `file_name`, `encrypted_key`).
+    /// `act == "syncmsg_info"` — phone finished uploading V1 backup package with metadata.
     BackupReady {
         url: String,
         file_name: String,
         encrypted_key: String,
         checksum: String,
+        public_key: String,
+        uid: Option<i64>,
+        file_size: Option<u64>,
+        db_format: Option<i64>,
+        msg_total: Option<u64>,
     },
     /// `act == "upload_batch"` (`act_type == "transfer_sync2"`) — Sync v2 chunk (used by iOS).
     SyncV2Batch {
@@ -12226,12 +12231,20 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
             "transfer_after_login" => {
                 if let Some(tk) = parsed_data
                     .get("temp_key")
+                    .or_else(|| parsed_data.get("tempKey"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    let imei = parsed_data
+                        .get("imei")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string();
                     out.push(MobileSyncControlEvent::TransferAfterLogin {
                         temp_key: tk.to_string(),
+                        imei,
                     });
                 }
             }
@@ -12401,6 +12414,20 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 });
             }
             "syncmsg_info" => {
+                let parse_i64 = |v: Option<&Value>| -> Option<i64> {
+                    v.and_then(|val| {
+                        val.as_i64()
+                            .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+                            .or_else(|| val.as_str()?.trim().parse::<i64>().ok())
+                    })
+                };
+                let parse_u64 = |v: Option<&Value>| -> Option<u64> {
+                    v.and_then(|val| {
+                        val.as_u64()
+                            .or_else(|| val.as_i64().and_then(|n| u64::try_from(n).ok()))
+                            .or_else(|| val.as_str()?.trim().parse::<u64>().ok())
+                    })
+                };
                 let url = parsed_data
                     .get("url")
                     .and_then(Value::as_str)
@@ -12422,12 +12449,42 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let public_key = parsed_data
+                    .get("public_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let uid = parse_i64(parsed_data.get("uid")).filter(|&id| id > 0);
+                let file_size = parse_u64(parsed_data.get("file_size"));
+                let db_info_val: Value = match parsed_data.get("db_info") {
+                    Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::Null),
+                    Some(v) => v.clone(),
+                    None => Value::Null,
+                };
+                let db_format = parse_i64(db_info_val.get("db_format"));
+                let msg_total = parse_u64(
+                    db_info_val
+                        .get("backup_db")
+                        .and_then(|d| d.get("msg_total"))
+                        .or_else(|| db_info_val.get("origin_db").and_then(|d| d.get("msg_total"))),
+                );
+                crate::logger::log_sync(&format!(
+                    "ctrl syncmsg_info meta: file_size={file_size:?} db_format={db_format:?} msg_total={msg_total:?} has_checksum={} has_pubkey={} has_uid={}",
+                    !checksum.trim().is_empty(),
+                    !public_key.trim().is_empty(),
+                    uid.is_some()
+                ));
                 if !url.is_empty() {
                     out.push(MobileSyncControlEvent::BackupReady {
                         url,
                         file_name,
                         encrypted_key,
                         checksum,
+                        public_key,
+                        uid,
+                        file_size,
+                        db_format,
+                        msg_total,
                     });
                 }
             }

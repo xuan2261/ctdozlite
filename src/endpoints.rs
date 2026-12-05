@@ -50,6 +50,9 @@ pub const BOARD: &str = "https://board-wpa.chat.zalo.me";
 /// Zalo ID lookup host for `/api/znoise` (mobile sync V1/V2 thread and sender ID mapping).
 pub const ZWID: &str = "https://zwid.api.zalo.me";
 
+/// Primary Zalo Web origin used for session cookie lookup.
+pub const CHAT_WEB: &str = "https://chat.zalo.me";
+
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {
     SERVICE_MAP_V3

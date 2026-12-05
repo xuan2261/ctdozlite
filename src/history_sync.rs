@@ -1256,6 +1256,23 @@ pub async fn import_mobile_backup_container(
     crate::mobile_sync_v1::import_mobile_backup_container_v1(s, url, encrypted_key).await
 }
 
+/// Download, decrypt, decompress, and ingest a mobile backup container (.db.crypt)
+/// using full `syncmsg_info` metadata (`db_format`, `checksum`, `uid`, `file_size`, `public_key`).
+pub async fn import_mobile_backup_container_with_meta(
+    s: &Session,
+    url: &str,
+    encrypted_key: &str,
+    meta: &crate::mobile_sync_v1::V1BackupMetadata,
+) -> Result<usize> {
+    crate::mobile_sync_v1::import_mobile_backup_container_v1_with_meta(
+        s,
+        url,
+        encrypted_key,
+        meta,
+    )
+    .await
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SyncV2Keys {
     pub ik_pub: String,

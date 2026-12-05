@@ -638,18 +638,16 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
 
 /// Build an HTTP client for large streaming downloads (mobile sync containers, V2 batches)
 /// that enforces a per-chunk `read_timeout` instead of a fixed 35-second total request cap.
+///
+/// Omits `Origin`/`Referer` (matching Zalo PC's backup download headers) and disables automatic
+/// redirects so the caller can re-validate host trust and strip cookies across redirect hops.
 fn build_download_http_client(
-    jar: &Arc<Jar>,
     proxy_url: Option<&str>,
     connect_timeout: std::time::Duration,
     read_timeout: std::time::Duration,
 ) -> Result<Client> {
-    let mut default_headers = HeaderMap::new();
-    default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
-    default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
     let mut builder = Client::builder()
-        .cookie_provider(Arc::clone(jar))
-        .default_headers(default_headers)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .user_agent(
@@ -691,19 +689,76 @@ pub fn is_trusted_zalo_download_host(url: &str) -> bool {
 }
 
 impl Session {
-    /// Build a session-aware download client reusing cookies and proxy settings with a
-    /// per-chunk `read_timeout` and no short total transfer deadline.
+    /// Build a proxy-aware download client with a per-chunk `read_timeout`, no short total
+    /// transfer deadline, and explicit caller-controlled redirects.
     pub fn build_download_client(
         &self,
         connect_timeout: std::time::Duration,
         read_timeout: std::time::Duration,
     ) -> Result<Client> {
         build_download_http_client(
-            &self.jar,
             self.proxy_url.as_deref(),
             connect_timeout,
             read_timeout,
         )
+    }
+
+    /// Build a `Cookie` header containing auth-domain session cookies (`zpw_sek`, `zpw_uin`,
+    /// and any jar cookies for `chat.zalo.me`) strictly when `url` targets a trusted Zalo host.
+    pub fn zalo_download_cookie_header(&self, url: &str) -> Option<String> {
+        use reqwest::cookie::CookieStore;
+        if !is_trusted_zalo_download_host(url) {
+            return None;
+        }
+        let mut ordered: Vec<(String, String)> = Vec::new();
+        let mut insert_cookie = |name: &str, val: &str| {
+            let k = name.trim();
+            let v = val.trim();
+            if k.is_empty() || v.is_empty() {
+                return;
+            }
+            if let Some(existing) = ordered.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = v.to_string();
+            } else {
+                ordered.push((k.to_string(), v.to_string()));
+            }
+        };
+
+        for origin in [crate::endpoints::CHAT_WEB, crate::endpoints::WPA_CHAT] {
+            let Ok(origin_url) = reqwest::Url::parse(origin) else {
+                continue;
+            };
+            let Some(hdr) = self.jar.cookies(&origin_url) else {
+                continue;
+            };
+            let Ok(raw) = hdr.to_str() else {
+                continue;
+            };
+            for pair in raw.split(';') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    insert_cookie(k, v);
+                }
+            }
+        }
+
+        if let Some(sek) = self.effective_zpw_sek() {
+            insert_cookie("zpw_sek", &sek);
+        }
+        if let Some(uin) = self.login.as_ref().map(|l| l.uin.as_str()) {
+            insert_cookie("zpw_uin", uin);
+        }
+
+        if ordered.is_empty() {
+            None
+        } else {
+            Some(
+                ordered
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        }
     }
 }
 

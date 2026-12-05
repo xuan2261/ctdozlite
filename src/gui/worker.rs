@@ -114,16 +114,20 @@ pub(super) async fn handle_mobile_sync_controls(
             return;
         }
         match sync_ev {
-            crate::chat::MobileSyncControlEvent::TransferAfterLogin { temp_key } => {
-                crate::history_sync::set_latest_mobile_temp_key(&temp_key);
-                if trigger_sync_on_login {
-                    let known = crate::chat::load_threads_cache_for(&uin);
-                    if let Some(wtx) = WORKER_TX.get() {
-                        let _ = wtx.send(WorkerCmd::SyncPhoneMessages {
-                            threads: known,
-                            send_phone_prompt: false,
-                        });
+            crate::chat::MobileSyncControlEvent::TransferAfterLogin { temp_key, imei } => {
+                if imei.is_empty() || imei == s.imei {
+                    crate::history_sync::set_latest_mobile_temp_key(&temp_key);
+                    if trigger_sync_on_login {
+                        let known = crate::chat::load_threads_cache_for(&uin);
+                        if let Some(wtx) = WORKER_TX.get() {
+                            let _ = wtx.send(WorkerCmd::SyncPhoneMessages {
+                                threads: known,
+                                send_phone_prompt: false,
+                            });
+                        }
                     }
+                } else {
+                    crate::logger::log_sync("bỏ qua transfer_after_login không khớp imei phiên");
                 }
             }
             crate::chat::MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id } => {
@@ -180,7 +184,12 @@ pub(super) async fn handle_mobile_sync_controls(
                 url,
                 file_name,
                 encrypted_key,
-                ..
+                checksum,
+                public_key,
+                uid,
+                file_size,
+                db_format,
+                msg_total,
             } => {
                 crate::history_sync::mark_v1_responded();
                 if !crate::history_sync::mark_backup_url_seen(&url) {
@@ -193,7 +202,23 @@ pub(super) async fn handle_mobile_sync_controls(
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(status_dl));
                 ctx.request_repaint();
 
-                match crate::history_sync::import_mobile_backup_container(&s, &url, &encrypted_key).await {
+                let meta = crate::mobile_sync_v1::V1BackupMetadata {
+                    file_name: file_name.clone(),
+                    checksum,
+                    public_key,
+                    uid,
+                    file_size,
+                    db_format,
+                    msg_total,
+                };
+                match crate::history_sync::import_mobile_backup_container_with_meta(
+                    &s,
+                    &url,
+                    &encrypted_key,
+                    &meta,
+                )
+                .await
+                {
                     Ok(count) => {
                         let total = crate::history_sync::add_sync_v2_imported_count(count);
                         let note = format!("🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!");
