@@ -642,3 +642,160 @@ fn review_hardening_dirname_collision_bom_null_fallbacks_and_live_preservation()
     assert!(g7.is_group);
     assert_eq!(g7.messages[0].kind, MessageKind::Gif);
 }
+
+#[test]
+fn plaintext_zalo_pc_sqlite_with_index_db_and_wal_without_shm_imports_losslessly() {
+    let dir = TempDirGuard::new("zalo_pc_sqlite_wal");
+    let writer_dir = dir.path.join("live_writer");
+    let core_dir = dir
+        .path
+        .join("Database")
+        .join("_production")
+        .join("100001")
+        .join("Core");
+    let msg_dir = core_dir.join("Message");
+    fs::create_dir_all(&writer_dir).unwrap();
+    fs::create_dir_all(&msg_dir).unwrap();
+
+    // Create Index.db with decomposed Vietnamese contact & group names.
+    let idx_path = core_dir.join("Index.db");
+    {
+        let conn = rusqlite::Connection::open(&idx_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE friends_info (userId TEXT, displayName TEXT, zaloName TEXT);
+             INSERT INTO friends_info VALUES ('200002', 'Nguye\u{0302}\u{0303}n An', '');
+             CREATE TABLE [group] (userId TEXT, displayName TEXT);
+             INSERT INTO [group] VALUES ('900009', 'Nho\u{0301}m Ky\u{0303} Thua\u{0323}\u{0302}t');",
+        )
+        .unwrap();
+    }
+
+    // Create a group DB in WAL mode, insert rows while keeping the writer open (uncheckpointed),
+    // and copy ONLY .db + .db-wal (omitting -shm) to truly test WAL-without-SHM replay.
+    let writer_db = writer_dir.join("g900009.db");
+    let grp_db = msg_dir.join("g900009.db");
+    let grp_wal = msg_dir.join("g900009.db-wal");
+    let grp_shm = msg_dir.join("g900009.db-shm");
+    {
+        let conn = rusqlite::Connection::open(&writer_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE message (
+                 msgId TEXT,
+                 cliMsgId TEXT,
+                 fromUid TEXT,
+                 toUid TEXT,
+                 dName TEXT,
+                 msgType INTEGER,
+                 sendDttm TEXT,
+                 message TEXT,
+                 quote TEXT
+             );
+             INSERT INTO message VALUES (
+                 'sq1', 'csq1', '300003', 'g900009', 'Bi\u{0300}nh', 1, '1700010000000',
+                 'Xin cha\u{0300}o SQLite thua\u{0302}\u{0300}n',
+                 '{\"msg\":\"Tin tra\u{0309} lo\u{031b}\u{0300}i\",\"fromD\":\"An\"}'
+             );
+             INSERT INTO message VALUES (
+                 'sq2', 'csq2', '100001', 'g900009', '', 2, '1700010001000',
+                 '{\"oriUrl\":\"https://cdn.example.invalid/jxl/a.jxl?jxlstatus=1\",\"title\":\"A\u{0309}nh\",\"width\":800,\"height\":600}',
+                 NULL
+             );
+             INSERT INTO message VALUES (
+                 'sq_bad_sender', 'csq3', NULL, 'g900009', '', 1, '1700010002000',
+                 'should reject null sender',
+                 NULL
+             );",
+        )
+        .unwrap();
+        let writer_wal = writer_dir.join("g900009.db-wal");
+        assert!(writer_wal.is_file());
+        assert!(fs::metadata(&writer_wal).unwrap().len() > 0);
+        fs::copy(&writer_db, &grp_db).unwrap();
+        fs::copy(&writer_wal, &grp_wal).unwrap();
+    }
+    assert!(grp_wal.is_file());
+    assert!(fs::metadata(&grp_wal).unwrap().len() > 0);
+    assert!(!grp_shm.exists());
+
+    // Snapshot original bytes of g900009.db and -wal to prove zero source mutation.
+    let orig_db_bytes = fs::read(&grp_db).unwrap();
+    let orig_wal_bytes = fs::read(&grp_wal).unwrap();
+
+    // Add auxiliary non-chat DBs (Media.db, ftsm_100001.db) and one encrypted .db.
+    fs::write(msg_dir.join("Media.db"), vec![0xaa; 64]).unwrap();
+    fs::write(msg_dir.join("ftsm_100001.db"), vec![0xbb; 64]).unwrap();
+    fs::write(msg_dir.join("200002.db"), vec![0xcc; 64]).unwrap();
+
+    let dst_db = dir.path.join("dest.db");
+    let dst_str = dst_db.to_str().unwrap();
+
+    // Mismatched account UIN must be rejected at BOTH root AND nested Core/Message sub-path!
+    let mismatch_root =
+        import_history_from_path_for_account(&dir.path, dst_str, Some("999999")).unwrap_err();
+    assert!(mismatch_root.to_string().contains("không khớp"));
+    let mismatch_sub =
+        import_history_from_path_for_account(&msg_dir, dst_str, Some("999999")).unwrap_err();
+    assert!(mismatch_sub.to_string().contains("không khớp"));
+
+    // Matching account UIN imports the readable WAL-without-SHM group DB without mutating sources.
+    let rep = import_history_from_path_for_account(&dir.path, dst_str, Some("100001")).unwrap();
+    assert_eq!(rep.threads_imported, 1);
+    assert_eq!(rep.messages_imported, 2);
+    assert_eq!(rep.rejected_records, 1);
+    assert_eq!(fs::read(&grp_db).unwrap(), orig_db_bytes);
+    assert_eq!(fs::read(&grp_wal).unwrap(), orig_wal_bytes);
+    assert!(!grp_shm.exists());
+
+    let store = MessageStore::open(dst_str).unwrap();
+    let mut threads = Vec::new();
+    store.hydrate_threads(&mut threads, 20).unwrap();
+    let grp = threads.iter().find(|t| t.id == "900009").unwrap();
+    assert!(grp.is_group);
+    assert_eq!(grp.name, "Nhóm Kỹ Thuật");
+    assert_eq!(grp.messages.len(), 2);
+
+    let sq1 = grp.messages.iter().find(|m| m.id == "sq1").unwrap();
+    assert!(!sq1.is_outgoing);
+    assert_eq!(sq1.text, "Xin chào SQLite thuần");
+    assert_eq!(sq1.sender, "Bình");
+    assert_eq!(sq1.reply_to_text.as_deref(), Some("Tin trả lời"));
+    assert_eq!(sq1.reply_to_sender.as_deref(), Some("An"));
+
+    let sq2 = grp.messages.iter().find(|m| m.id == "sq2").unwrap();
+    assert!(sq2.is_outgoing);
+    assert_eq!(sq2.kind, MessageKind::Photo);
+    assert_eq!(
+        sq2.photo_original_url.as_deref(),
+        Some("https://cdn.example.invalid/jpg/a.jpg")
+    );
+    assert_eq!(sq2.media_size, Some([800, 600]));
+
+    // Re-importing the same directory is idempotent.
+    let rep2 = import_history_from_path_for_account(&dir.path, dst_str, Some("100001")).unwrap();
+    assert_eq!(rep2.messages_imported, 0);
+    assert_eq!(rep2.skipped_duplicates, 2);
+
+    // Purely encrypted directory reports exact non-PII diagnostic counts (skipping auxiliary Media/ftsm).
+    let enc_dir = dir.path.join("enc_only");
+    let enc_msg = enc_dir
+        .join("Database")
+        .join("_production")
+        .join("100001")
+        .join("Core")
+        .join("Message");
+    fs::create_dir_all(&enc_msg).unwrap();
+    fs::write(enc_msg.join("200002.db"), vec![0x9a; 128]).unwrap();
+    fs::write(enc_msg.join("g900009.db"), vec![0x9b; 128]).unwrap();
+    fs::write(enc_msg.join("tiny.db"), [0x01, 0x02]).unwrap();
+    fs::write(enc_msg.join("Media.db"), vec![0x9c; 128]).unwrap();
+    let enc_err = import_history_from_path_for_account(&enc_dir, dst_str, Some("100001"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        enc_err.contains("2/3 tệp .db"),
+        "expected exact non-PII count in error, got: {enc_err}"
+    );
+    assert!(enc_err.contains("quá nhỏ: 1"), "got: {enc_err}");
+}

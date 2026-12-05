@@ -36,6 +36,8 @@ pub mod socket;
 /// NFC normalisation of display and composer text (egui does not shape combining marks).
 pub mod text_normalize;
 pub mod storage_manager;
+/// Read-only WAL-safe SQLite snapshot and plaintext database history importer.
+pub mod sqlite_import;
 pub mod store;
 pub mod group_llm;
 pub mod group_stats;

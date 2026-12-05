@@ -2905,6 +2905,18 @@ pub fn import_history_from_path_for_account(
     if !src.exists() {
         anyhow::bail!("Đường dẫn nguồn không tồn tại: {}", src.display());
     }
+    if let (Some(path_uin), Some(expected)) = (
+        crate::sqlite_import::extract_native_production_account_uin(src),
+        expected_account_uin
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if path_uin != expected {
+            anyhow::bail!(
+                "Đường dẫn Database/_production không khớp với tài khoản đang đăng nhập (từ chối nhập để tránh trộn dữ liệu giữa các tài khoản)."
+            );
+        }
+    }
     let mut dst = MessageStore::open(dst_db_path)?;
     let mut report = ImportReport::default();
 
@@ -2918,10 +2930,33 @@ pub fn import_history_from_path_for_account(
         return Ok(report);
     }
 
-    let has_native_prod = src.is_dir() && src.join("Database").join("_production").is_dir();
+    let is_prod_dir = src.is_dir()
+        && src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("_production"));
+    let has_native_layout = src.is_dir()
+        && (is_prod_dir
+            || src.join("Database").join("_production").is_dir()
+            || src.join("Core").join("Message").is_dir()
+            || src.join("Message").is_dir());
 
     let mut files_to_import = Vec::new();
+    let mut seen_lower_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut index_names = std::collections::HashMap::new();
+
     if src.is_dir() {
+        for idx_cand in [
+            src.join("Index.db"),
+            src.parent().map(|p| p.join("Index.db")).unwrap_or_default(),
+        ] {
+            if idx_cand.is_file() {
+                crate::sqlite_import::load_names_from_plaintext_index_db(
+                    &idx_cand,
+                    &mut index_names,
+                );
+            }
+        }
         for candidate in [
             "zalo_history.db",
             "ctdozlite_history.db",
@@ -2929,35 +2964,65 @@ pub fn import_history_from_path_for_account(
             "export.json",
         ] {
             let p = src.join(candidate);
-            if p.is_file() {
+            if p.is_file() && seen_lower_names.insert(candidate.to_ascii_lowercase()) {
                 files_to_import.push(p);
             }
         }
-        if let Ok(entries) = std::fs::read_dir(src) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() && !files_to_import.contains(&p) {
-                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                        if matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "db" | "sqlite" | "sqlite3" | "json"
-                        ) {
-                            files_to_import.push(p);
-                        }
+        let mut dir_files: Vec<std::path::PathBuf> = std::fs::read_dir(src)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        dir_files.sort();
+        for p in dir_files {
+            let lower_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if !lower_name.is_empty() && !seen_lower_names.contains(&lower_name) {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "db" | "sqlite" | "sqlite3" | "json"
+                    ) {
+                        seen_lower_names.insert(lower_name);
+                        files_to_import.push(p);
                     }
                 }
             }
         }
     } else {
+        if let Some(parent) = src.parent() {
+            for idx_cand in [
+                parent.join("Index.db"),
+                parent
+                    .parent()
+                    .map(|gp| gp.join("Index.db"))
+                    .unwrap_or_default(),
+            ] {
+                if idx_cand.is_file() {
+                    crate::sqlite_import::load_names_from_plaintext_index_db(
+                        &idx_cand,
+                        &mut index_names,
+                    );
+                }
+            }
+        }
         files_to_import.push(src.to_path_buf());
     }
 
-    if files_to_import.is_empty() && !has_native_prod {
+    if files_to_import.is_empty() && !has_native_layout {
         anyhow::bail!(
             "Không tìm thấy tệp dữ liệu lịch sử (.db, .sqlite, .json, .jsonl) trong {}",
             src.display()
         );
     }
+
+    let mut native_stats = crate::sqlite_import::NativeScanStats::default();
 
     for file_path in files_to_import {
         if let Ok(canon_src) = std::fs::canonicalize(&file_path) {
@@ -2967,102 +3032,69 @@ pub fn import_history_from_path_for_account(
                 }
             }
         }
-        let bytes = std::fs::read(&file_path)?;
-        if bytes.starts_with(b"SQLite format 3") {
-            let src_conn = Connection::open_with_flags(
-                &file_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            let has_messages_table = src_conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
-                    [],
-                    |_| Ok(()),
-                )
-                .is_ok();
-            if !has_messages_table {
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let stem = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+
+        if matches!(ext.as_str(), "db" | "sqlite" | "sqlite3") {
+            if src.is_dir() && crate::sqlite_import::is_auxiliary_zalo_db(stem) {
+                native_stats.auxiliary_skipped += 1;
                 continue;
             }
-            let src_threads: Vec<StoredThread> = src_conn
-                .prepare("SELECT thread_id, name, is_group, last_ts FROM threads")
-                .ok()
-                .and_then(|mut s| {
-                    s.query_map([], |row| {
-                        let is_grp: i64 = row.get(2).unwrap_or(0);
-                        Ok(StoredThread {
-                            thread_id: row.get(0)?,
-                            name: row.get(1).unwrap_or_default(),
-                            is_group: is_grp != 0,
-                            last_ts: row.get(3).unwrap_or(0),
-                            vanish_duration_sec: 0,
-                            vanish_started_at_sec: 0,
-                            last_read_msg_id: String::new(),
-                        })
-                    })
-                    .ok()
-                    .map(|rows| rows.flatten().collect())
-                })
-                .unwrap_or_default();
-            dst.conn.execute_batch("BEGIN")?;
-            let step = (|| -> Result<(usize, usize, usize)> {
-                let mut t_cnt = 0;
-                let mut m_cnt = 0;
-                let mut dup_cnt = 0;
-                for st in &src_threads {
-                    dst.upsert_thread(st)?;
-                    t_cnt += 1;
+            native_stats.total_db += 1;
+            match crate::sqlite_import::inspect_db_header(&file_path) {
+                crate::sqlite_import::DbHeaderKind::StandardSqlite => {
+                    native_stats.standard_sqlite += 1;
+                    let _ = crate::sqlite_import::import_standard_sqlite_file(
+                        &file_path,
+                        &mut dst,
+                        expected_account_uin,
+                        &index_names,
+                        &mut report,
+                    )?;
                 }
-                let mut stmt = src_conn.prepare(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-                     FROM messages ORDER BY ts ASC",
-                )?;
-                let rows = stmt.query_map([], |row| {
-                    let is_out: i64 = row.get(7).unwrap_or(0);
-                    Ok(StoredMessage {
-                        msg_id: row.get(0)?,
-                        thread_id: row.get(1)?,
-                        sender_id: row.get(2).unwrap_or_default(),
-                        sender_name: row.get(3).unwrap_or_default(),
-                        text: row.get(4).unwrap_or_default(),
-                        msg_type: row.get(5).unwrap_or_default(),
-                        ts: row.get(6).unwrap_or(0),
-                        is_outgoing: is_out != 0,
-                        raw_json: row.get(8).unwrap_or_default(),
-                    })
-                })?;
-                for r in rows {
-                    let sm = r?;
-                    if dst.insert_imported_message(&sm)? {
-                        m_cnt += 1;
-                    } else {
-                        dup_cnt += 1;
-                    }
+                crate::sqlite_import::DbHeaderKind::Nonstandard => {
+                    native_stats.nonstandard_encrypted += 1;
                 }
-                Ok((t_cnt, m_cnt, dup_cnt))
-            })();
-            match step {
-                Ok((tc, mc, dc)) => {
-                    dst.conn.execute_batch("COMMIT")?;
-                    if tc > 0 || mc > 0 || dc > 0 {
-                        report.threads_imported += tc;
-                        report.messages_imported += mc;
-                        report.skipped_duplicates += dc;
-                        report.sources_read.push(
-                            file_path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into(),
-                        );
-                    }
+                crate::sqlite_import::DbHeaderKind::TooSmall => {
+                    native_stats.too_small += 1;
                 }
-                Err(e) => {
-                    let _ = dst.conn.execute_batch("ROLLBACK");
-                    return Err(e);
+                crate::sqlite_import::DbHeaderKind::ReadError => {
+                    native_stats.read_errors += 1;
                 }
             }
-        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+            continue;
+        }
+
+        if crate::sqlite_import::inspect_db_header(&file_path)
+            == crate::sqlite_import::DbHeaderKind::StandardSqlite
+        {
+            native_stats.total_db += 1;
+            native_stats.standard_sqlite += 1;
+            let _ = crate::sqlite_import::import_standard_sqlite_file(
+                &file_path,
+                &mut dst,
+                expected_account_uin,
+                &index_names,
+                &mut report,
+            )?;
+            continue;
+        }
+
+        const MAX_JSON_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(&file_path) {
+            if meta.len() > MAX_JSON_BACKUP_BYTES {
+                continue;
+            }
+        }
+        let bytes = std::fs::read(&file_path)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
             let clean_text = text.trim_start_matches('\u{feff}');
             let parsed_threads: Vec<Thread> =
                 if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(clean_text) {
@@ -3094,45 +3126,35 @@ pub fn import_history_from_path_for_account(
                     );
                 }
             }
-        } else if bytes.len() >= 4096 {
-            if let Some(decrypted_bytes) = try_decrypt_zalo_pc_database(&bytes) {
-                let tmp_dir = std::env::temp_dir();
-                let tmp_name = format!(
-                    "ctdozlite_import_{}_{}.db",
-                    std::process::id(),
-                    report.sources_read.len()
-                );
-                let tmp_path = tmp_dir.join(tmp_name);
-                if std::fs::write(&tmp_path, &decrypted_bytes).is_ok() {
-                    if let Ok(src_conn) = Connection::open(&tmp_path) {
-                        let _ = import_official_zalo_pc_db(
-                            &src_conn,
-                            &mut dst,
-                            &file_path,
-                            &mut report,
-                        );
-                    }
-                    let _ = std::fs::remove_file(&tmp_path);
-                }
-            }
         }
     }
 
     if src.is_dir() {
-        let _ = scan_and_import_zalo_data_dir(src, &mut dst, &mut report);
+        crate::sqlite_import::scan_native_zalo_directory(
+            src,
+            &mut dst,
+            expected_account_uin,
+            &mut report,
+            &mut native_stats,
+        )?;
     }
 
     if report.sources_read.is_empty()
         && report.messages_imported == 0
         && report.skipped_duplicates == 0
     {
-        if has_native_prod {
+        if native_stats.nonstandard_encrypted > 0 || has_native_layout {
             anyhow::bail!(
-                "Phát hiện thư mục ZaloData gốc (Database/_production), nhưng cơ sở dữ liệu gốc đang mã hóa hoặc không tương thích (nhập 0 tin nhắn). Hãy xuất dữ liệu hợp lệ sang JSON/JSONL trước khi nhập."
+                "Phát hiện {}/{} tệp .db không có header SQLite chuẩn (đã mã hóa / không tương thích; SQLite chuẩn: {}, quá nhỏ: {}, lỗi đọc: {}). CTDOZLite không tự giải mã dữ liệu gốc — hãy xuất dữ liệu hợp lệ sang JSON/JSONL hoặc SQLite thuần trước khi nhập.",
+                native_stats.nonstandard_encrypted,
+                native_stats.total_db,
+                native_stats.standard_sqlite,
+                native_stats.too_small,
+                native_stats.read_errors
             );
         }
         anyhow::bail!(
-            "Không đọc được dữ liệu lịch sử hợp lệ từ nguồn đã chọn (hỗ trợ .db SQLite, .json CTDOZLite, .jsonl hoặc thư mục xuất JSONL)."
+            "Không đọc được dữ liệu lịch sử hợp lệ từ nguồn đã chọn (hỗ trợ .db/.sqlite thuần, .json CTDOZLite, .jsonl hoặc thư mục xuất JSONL)."
         );
     }
 
@@ -3191,286 +3213,6 @@ fn import_threads_non_destructive(
             Err(e)
         }
     }
-}
-
-/// Scan a directory for Zalo PC's `Core/Message` database folder and `Index.db`, decrypting and importing them.
-fn scan_and_import_zalo_data_dir(
-    root: &std::path::Path,
-    dst: &mut MessageStore,
-    report: &mut ImportReport,
-) -> Result<()> {
-    // 1. Recover the 32-char XOR key from Local Storage LevelDB if present
-    let mut cipher_key = recover_zalo_localstorage_key(root);
-    if cipher_key.is_empty() {
-        cipher_key = "de039414865b856ea650d3305b1f387f".to_string();
-    }
-
-    let mut message_dirs = Vec::new();
-    let mut index_files = Vec::new();
-
-    let search_roots = vec![root.to_path_buf()];
-
-    for s_root in search_roots {
-        let prod = s_root.join("Database").join("_production");
-        if let Ok(entries) = std::fs::read_dir(&prod) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let msg_dir = p.join("Core").join("Message");
-                    if msg_dir.is_dir() {
-                        message_dirs.push(msg_dir);
-                    }
-                    let idx_file = p.join("Core").join("Index.db");
-                    if idx_file.is_file() {
-                        index_files.push(idx_file);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut id_to_name: std::collections::HashMap<String, (String, bool)> =
-        std::collections::HashMap::new();
-    for idx_path in index_files {
-        if let Ok(bytes) = std::fs::read(&idx_path) {
-            if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cipher_key.as_bytes()) {
-                let tmp_p = std::env::temp_dir().join(format!("idx_{}.db", std::process::id()));
-                if std::fs::write(&tmp_p, &dec).is_ok() {
-                    if let Ok(conn) = Connection::open(&tmp_p) {
-                        let _ = query_names_from_index_db(&conn, &mut id_to_name);
-                    }
-                    let _ = std::fs::remove_file(&tmp_p);
-                }
-            }
-        }
-    }
-
-    for msg_dir in message_dirs {
-        if let Ok(entries) = std::fs::read_dir(msg_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("db") {
-                    let stem = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cipher_key.as_bytes()) {
-                            let tmp_p = std::env::temp_dir().join(format!(
-                                "msg_{}_{}.db",
-                                std::process::id(),
-                                stem
-                            ));
-                            if std::fs::write(&tmp_p, &dec).is_ok() {
-                                if let Ok(conn) = Connection::open(&tmp_p) {
-                                    let thread_id = stem.clone();
-                                    let (t_name, is_group) =
-                                        id_to_name.get(&thread_id).cloned().unwrap_or_else(|| {
-                                            (
-                                                format!("Người dùng {thread_id}"),
-                                                thread_id.starts_with('g'),
-                                            )
-                                        });
-                                    let _ = import_message_table(
-                                        &conn,
-                                        dst,
-                                        &thread_id,
-                                        &t_name,
-                                        is_group,
-                                        &cipher_key,
-                                        report,
-                                    );
-                                }
-                                let _ = std::fs::remove_file(&tmp_p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Attempt to query contact & group display names from a decrypted `Index.db`.
-fn query_names_from_index_db(
-    conn: &Connection,
-    out: &mut std::collections::HashMap<String, (String, bool)>,
-) -> Result<()> {
-    if let Ok(mut stmt) = conn.prepare("SELECT userId, displayName, zaloName FROM friends_info") {
-        let rows = stmt.query_map([], |r| {
-            let uid: String = r.get(0)?;
-            let dname: String = r.get(1).unwrap_or_default();
-            let zname: String = r.get(2).unwrap_or_default();
-            let name = if !dname.trim().is_empty() {
-                dname
-            } else {
-                zname
-            };
-            Ok((uid, name))
-        })?;
-        for r in rows.flatten() {
-            if !r.0.is_empty() && !r.1.is_empty() {
-                out.insert(r.0, (r.1, false));
-            }
-        }
-    }
-    if let Ok(mut stmt) = conn.prepare("SELECT userId, displayName, zaloName FROM friend") {
-        let rows = stmt.query_map([], |r| {
-            let uid: String = r.get(0)?;
-            let dname: String = r.get(1).unwrap_or_default();
-            let zname: String = r.get(2).unwrap_or_default();
-            let name = if !dname.trim().is_empty() {
-                dname
-            } else {
-                zname
-            };
-            Ok((uid, name))
-        })?;
-        for r in rows.flatten() {
-            if !r.0.is_empty() && !r.1.is_empty() {
-                out.insert(r.0, (r.1, false));
-            }
-        }
-    }
-    if let Ok(mut stmt) = conn.prepare("SELECT userId, displayName FROM [group]") {
-        let rows = stmt.query_map([], |r| {
-            let uid: String = r.get(0)?;
-            let dname: String = r.get(1).unwrap_or_default();
-            Ok((uid, dname))
-        })?;
-        for r in rows.flatten() {
-            if !r.0.is_empty() && !r.1.is_empty() {
-                let mut gid = r.0.clone();
-                out.insert(gid.clone(), (r.1.clone(), true));
-                if !gid.starts_with('g') {
-                    gid.insert(0, 'g');
-                    out.insert(gid, (r.1, true));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Import a decrypted official Zalo PC `message` table into `dst`.
-fn import_message_table(
-    src_conn: &Connection,
-    dst: &mut MessageStore,
-    thread_id: &str,
-    thread_name: &str,
-    is_group: bool,
-    cipher_key: &str,
-    report: &mut ImportReport,
-) -> Result<()> {
-    let mut stmt = match src_conn.prepare(
-        "SELECT msgId, cliMsgId, fromUid, toUid, dName, msgType, sendDttm, message, quote
-         FROM message ORDER BY CAST(sendDttm AS INTEGER) ASC",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Ok(()),
-    };
-
-    let mut msgs = Vec::new();
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0).unwrap_or_default(),
-            row.get::<_, String>(1).unwrap_or_default(),
-            row.get::<_, String>(2).unwrap_or_default(),
-            row.get::<_, String>(3).unwrap_or_default(),
-            row.get::<_, String>(4).unwrap_or_default(),
-            row.get::<_, i64>(5).unwrap_or(1),
-            row.get::<_, String>(6).unwrap_or_default(),
-            row.get::<_, String>(7).unwrap_or_default(),
-            row.get::<_, Option<String>>(8).unwrap_or_default(),
-        ))
-    })?;
-
-    for r in rows.flatten() {
-        let (msg_id, cli_msg_id, from_uid, _to_uid, dname, mtype, send_dttm, raw_msg, quote_str) =
-            r;
-        let ts: i64 = send_dttm.parse().unwrap_or(0);
-        let is_outgoing = from_uid == "0" || from_uid.is_empty();
-        let (text, mut meta) = decode_zalo_cipher_payload_with_meta(&raw_msg, cipher_key, mtype);
-        if let Some(q) = quote_str {
-            if !q.is_empty() {
-                meta.insert("quote".into(), serde_json::Value::String(q));
-            }
-        }
-        let msg_type_str = match mtype {
-            1 => "chat.text",
-            2 => "chat.photo",
-            4 => "chat.sticker",
-            6 => "chat.link",
-            18 => "chat.video",
-            19 => "chat.file",
-            _ => "chat.text",
-        };
-        msgs.push(StoredMessage {
-            msg_id: if !msg_id.is_empty() {
-                msg_id
-            } else {
-                cli_msg_id
-            },
-            thread_id: thread_id.to_string(),
-            sender_id: from_uid,
-            sender_name: if !dname.is_empty() {
-                dname
-            } else {
-                if is_outgoing {
-                    "Tôi".into()
-                } else {
-                    thread_name.into()
-                }
-            },
-            text,
-            msg_type: msg_type_str.to_string(),
-            ts,
-            is_outgoing,
-            raw_json: if meta.is_empty() {
-                String::new()
-            } else {
-                serde_json::Value::Object(meta).to_string()
-            },
-        });
-    }
-
-    if msgs.is_empty() {
-        return Ok(());
-    }
-
-    let last_ts = msgs.iter().map(|m| m.ts).max().unwrap_or(0);
-    dst.upsert_thread(&StoredThread {
-        thread_id: thread_id.to_string(),
-        name: thread_name.to_string(),
-        is_group,
-        last_ts,
-        vanish_duration_sec: 0,
-        vanish_started_at_sec: 0,
-        last_read_msg_id: String::new(),
-    })?;
-
-    dst.conn.execute_batch("BEGIN")?;
-    let mut added = 0;
-    let mut dups = 0;
-    for m in &msgs {
-        if dst.insert_imported_message(m)? {
-            added += 1;
-        } else {
-            dups += 1;
-        }
-    }
-    dst.conn.execute_batch("COMMIT")?;
-
-    report.threads_imported += 1;
-    report.messages_imported += added;
-    report.skipped_duplicates += dups;
-    report
-        .sources_read
-        .push(format!("ZaloPC: {thread_name} ({thread_id})"));
-    Ok(())
 }
 
 /// Recover the 32-character XOR key from LevelDB in `Partitions/zalo/Local Storage/leveldb`.
@@ -3702,37 +3444,6 @@ pub fn decode_zalo_cipher_payload(raw: &str, key: &str) -> String {
     text
 }
 
-fn decode_zalo_cipher_payload_with_meta(
-    raw: &str,
-    key: &str,
-    mtype: i64,
-) -> (String, serde_json::Map<String, serde_json::Value>) {
-    if raw.is_empty() || key.is_empty() {
-        return (raw.to_string(), serde_json::Map::new());
-    }
-    let s = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        if let Some(st) = val.as_str() {
-            st.to_string()
-        } else {
-            raw.to_string()
-        }
-    } else {
-        raw.to_string()
-    };
-    let key_chars: Vec<char> = key.chars().collect();
-    let k_len = key_chars.len();
-    let xored: String = s
-        .chars()
-        .enumerate()
-        .map(|(i, c)| {
-            let k = key_chars[i % k_len] as u32;
-            let code = c as u32 ^ k;
-            char::from_u32(code).unwrap_or(c)
-        })
-        .collect();
-    extract_zalo_message_text_and_meta(&xored, mtype)
-}
-
 /// Convert Zalo `.jxl` URLs (`/jxl/` ... `.jxl?jxlstatus=1`) to standard JPEG URLs (`/jpg/` ... `.jpg`)
 /// matching `QWlH.toJPGUrl` in `compact-app-pc.js:8396800`.
 pub fn jxl_to_jpg_url(url: &str) -> String {
@@ -3898,26 +3609,4 @@ fn extract_zalo_message_text_and_meta(
         }
     }
     (xored.to_string(), meta)
-}
-
-fn import_official_zalo_pc_db(
-    src_conn: &Connection,
-    dst: &mut MessageStore,
-    file_path: &std::path::Path,
-    report: &mut ImportReport,
-) -> Result<()> {
-    let stem = file_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("import_pc");
-    let cipher_key = "de039414865b856ea650d3305b1f387f";
-    import_message_table(
-        src_conn,
-        dst,
-        stem,
-        stem,
-        stem.starts_with('g'),
-        cipher_key,
-        report,
-    )
 }
