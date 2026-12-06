@@ -294,16 +294,44 @@ impl MessageStore {
         // Per-thread mini script workspace: bảng thread_scripts + thread_data + logs.
         Self::ensure_script_schema(&conn)?;
         if user_ver < 1 {
-            conn.execute_batch(
-                "BEGIN;
-                 DELETE FROM messages WHERE text = 'sendBubbleMessage';
-                 PRAGMA user_version = 1;
-                 COMMIT;",
-            )?;
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let step = (|| -> Result<()> {
+                let ver: i64 =
+                    conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if ver < 1 {
+                    conn.execute_batch(
+                        "DELETE FROM messages WHERE text = 'sendBubbleMessage';
+                         PRAGMA user_version = 1;",
+                    )?;
+                }
+                Ok(())
+            })();
+            match step.and_then(|()| Ok(conn.execute_batch("COMMIT;")?)) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
         }
         if user_ver < 2 {
-            Self::heal_sync_v2_misdecoded_rows(&conn)?;
-            conn.execute_batch("PRAGMA user_version = 2;")?;
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let step = (|| -> Result<()> {
+                let ver: i64 =
+                    conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if ver < 2 {
+                    Self::heal_sync_v2_misdecoded_rows(&conn)?;
+                    conn.execute_batch("PRAGMA user_version = 2;")?;
+                }
+                Ok(())
+            })();
+            match step.and_then(|()| Ok(conn.execute_batch("COMMIT;")?)) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
         }
 
         Ok(Self { conn })
@@ -476,16 +504,12 @@ impl MessageStore {
         }
 
         if !updates.is_empty() {
-            let tx = conn.unchecked_transaction()?;
-            {
-                let mut upd_stmt = tx.prepare(
-                    "UPDATE messages SET text = ?2, msg_type = ?3, raw_json = ?4 WHERE msg_id = ?1",
-                )?;
-                for (mid, new_text, new_type, new_raw) in updates {
-                    let _ = upd_stmt.execute(params![mid, new_text, new_type, new_raw]);
-                }
+            let mut upd_stmt = conn.prepare(
+                "UPDATE messages SET text = ?2, msg_type = ?3, raw_json = ?4 WHERE msg_id = ?1",
+            )?;
+            for (mid, new_text, new_type, new_raw) in updates {
+                upd_stmt.execute(params![mid, new_text, new_type, new_raw])?;
             }
-            tx.commit()?;
         }
         Ok(())
     }
@@ -493,47 +517,46 @@ impl MessageStore {
     /// Thêm cột vanish / bảng `thread_vanish` cho DB cũ (pre-vanish slice).
     /// Chạy an toàn nhiều lần: dò `PRAGMA table_info` rồi mới `ALTER TABLE`.
     fn ensure_vanish_schema(conn: &Connection) -> Result<()> {
-    let mut cols: Vec<String> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(threads)") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-            for c in rows.flatten() {
-                cols.push(c);
+        let mut cols: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in rows {
+                cols.push(c?);
             }
         }
+        let add_col = |sql: &str| -> Result<()> {
+            if let Err(err) = conn.execute(sql, []) {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !msg.contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+            Ok(())
+        };
+        if !cols.iter().any(|c| c == "vanish_duration_sec") {
+            add_col("ALTER TABLE threads ADD COLUMN vanish_duration_sec INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !cols.iter().any(|c| c == "vanish_started_at_sec") {
+            add_col(
+                "ALTER TABLE threads ADD COLUMN vanish_started_at_sec INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !cols.iter().any(|c| c == "last_read_msg_id") {
+            add_col("ALTER TABLE threads ADD COLUMN last_read_msg_id TEXT NOT NULL DEFAULT ''")?;
+        }
+        if !cols.iter().any(|c| c == "contact_name") {
+            add_col("ALTER TABLE threads ADD COLUMN contact_name INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS thread_vanish (
+                thread_id TEXT PRIMARY KEY,
+                duration_sec INTEGER NOT NULL,
+                started_at_sec INTEGER NOT NULL
+            );",
+        )?;
+        Ok(())
     }
-    if !cols.iter().any(|c| c == "vanish_duration_sec") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN vanish_duration_sec INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-    }
-    if !cols.iter().any(|c| c == "vanish_started_at_sec") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN vanish_started_at_sec INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-    }
-    if !cols.iter().any(|c| c == "last_read_msg_id") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN last_read_msg_id TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-    }
-    if !cols.iter().any(|c| c == "contact_name") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN contact_name INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS thread_vanish (
-            thread_id TEXT PRIMARY KEY,
-            duration_sec INTEGER NOT NULL,
-            started_at_sec INTEGER NOT NULL
-        );",
-    )?;
-    Ok(())
-}
 
     /// Tạo bảng workspace nhóm nếu DB cũ chưa có (group notes + keyword watch).
     /// Chạy an toàn nhiều lần: chỉ `CREATE TABLE IF NOT EXISTS`.
@@ -1590,11 +1613,8 @@ impl MessageStore {
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        match f(self) {
-            Ok(val) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(val)
-            }
+        match f(self).and_then(|val| Ok(self.conn.execute_batch("COMMIT").map(|()| val)?)) {
+            Ok(val) => Ok(val),
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(err)
@@ -3189,7 +3209,7 @@ fn import_threads_non_destructive(
     store: &mut MessageStore,
     threads: &[Thread],
 ) -> Result<(usize, usize, usize)> {
-    store.conn.execute_batch("BEGIN")?;
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
     let step = (|| -> Result<(usize, usize, usize)> {
         let mut t_cnt = 0usize;
         let mut added = 0usize;
@@ -3225,11 +3245,8 @@ fn import_threads_non_destructive(
         }
         Ok((t_cnt, added, dups))
     })();
-    match step {
-        Ok(counts) => {
-            store.conn.execute_batch("COMMIT")?;
-            Ok(counts)
-        }
+    match step.and_then(|counts| Ok(store.conn.execute_batch("COMMIT").map(|()| counts)?)) {
+        Ok(counts) => Ok(counts),
         Err(e) => {
             let _ = store.conn.execute_batch("ROLLBACK");
             Err(e)

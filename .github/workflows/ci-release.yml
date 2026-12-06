@@ -193,7 +193,8 @@ jobs:
           fi
           EOF
           chmod +x AppDir/AppRun
-          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum -c -
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "dist/ctdozlite-${VERSION}-x86_64.AppImage"
           chmod +x "dist/ctdozlite-${VERSION}-x86_64.AppImage"

@@ -969,7 +969,7 @@ fn persist_import_batch(
     files_read: &[String],
     report: &mut ImportReport,
 ) -> Result<()> {
-    dst.conn.execute_batch("BEGIN")?;
+    dst.conn.execute_batch("BEGIN IMMEDIATE")?;
     let step = (|| -> Result<(usize, usize, usize)> {
         let mut thread_count = 0usize;
         let mut inserted_count = 0usize;
@@ -999,9 +999,8 @@ fn persist_import_batch(
         Ok((thread_count, inserted_count, duplicate_count))
     })();
 
-    match step {
+    match step.and_then(|counts| Ok(dst.conn.execute_batch("COMMIT").map(|()| counts)?)) {
         Ok((t_cnt, m_cnt, dup_cnt)) => {
-            dst.conn.execute_batch("COMMIT")?;
             report.threads_imported += t_cnt;
             report.messages_imported += m_cnt;
             report.skipped_duplicates += dup_cnt;

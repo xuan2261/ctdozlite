@@ -39,19 +39,29 @@ pub fn encrypt_password(phone: &str, imei: &str, password: &str, salt: &str) -> 
     crate::crypto::encode_aes(enk.as_bytes(), &plain)
 }
 
-/// Salt generator for encrypt_password: 8 random alphanumerics.
+/// Salt generator for `encrypt_password`: 8 random lowercase alphanumerics via OS CSPRNG.
 pub fn random_salt() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
     const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
-        ^ ((std::process::id() as u64) << 17);
     let mut out = String::with_capacity(8);
-    for _ in 0..8 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        out.push(ALPHA[(seed >> 33) as usize % ALPHA.len()] as char);
+    let mut buf = [0u8; 16];
+    while out.len() < 8 {
+        if getrandom::fill(&mut buf).is_err() {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1);
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = ((ns >> ((i % 16) * 8)) ^ (i as u128 * 53)) as u8;
+            }
+        }
+        for &b in &buf {
+            if b < 252 {
+                out.push(ALPHA[(b as usize) % ALPHA.len()] as char);
+                if out.len() == 8 {
+                    break;
+                }
+            }
+        }
     }
     out
 }

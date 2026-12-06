@@ -132,6 +132,27 @@ pub fn credential_wipe_epoch() -> u64 {
     CREDENTIAL_WIPE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+static HISTORY_WIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HISTORY_WIPE_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Acquire the cross-thread lock serializing SQLite/cache history persistence against wipes.
+pub fn lock_history_wipe() -> std::sync::MutexGuard<'static, ()> {
+    HISTORY_WIPE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Monotonic generation counter incremented every time local account history is wiped.
+pub fn history_wipe_epoch() -> u64 {
+    HISTORY_WIPE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Increment and return the monotonic history wipe generation counter.
+pub fn bump_history_wipe_epoch() -> u64 {
+    HISTORY_WIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
 /// `true` when `uin` is safe to embed in a file name (ASCII letters, digits, `-`, `_`).
 ///
 /// Account ids come from `session.json`, which is untrusted input for path building.

@@ -798,6 +798,9 @@ pub enum GuiEvent {
         online: Option<(bool, String)>,
         is_oa: bool,
     },
+    FriendStatusCheckFailed {
+        user_id: String,
+    },
     QuoteSent {
         client_message_id: String,
         thread_id: String,
@@ -2198,13 +2201,13 @@ pub struct ZaloGuiApp {
     sticker_search_results: Vec<crate::chat::StickerItem>,
     sticker_search_loading: bool,
     last_sticker_search_dispatched: String,
-    last_sticker_search_edit_at: std::time::Instant,
+    last_sticker_search_edit_at: Option<f64>,
     sticker_suggest_keywords: HashSet<String>,
     composer_sticker_cache: HashMap<String, Vec<crate::chat::StickerItem>>,
     composer_sticker_loading: HashSet<String>,
     dismissed_sticker_suggest_for: String,
     last_composer_text: String,
-    last_composer_edit_at: std::time::Instant,
+    last_composer_edit_at: Option<f64>,
     composer_sticker_selected: Option<usize>,
     composer_mention_selected: usize,
     dismissed_mention_suggest_for: String,
@@ -2264,6 +2267,7 @@ pub struct ZaloGuiApp {
     /// Scripts per-thread: tab drawer (0 = list, 1 = editor), script đang sửa, draft code.
     script_tab: usize,
     script_list_cache: HashMap<String, Vec<crate::thread_script::ThreadScript>>,
+    pub(super) script_privacy_cache: HashMap<String, bool>,
     script_logs_cache: HashMap<String, Vec<crate::thread_script::ScriptLog>>,
     script_loading_threads: HashSet<String>,
     script_editing_id: Option<i64>,
@@ -2680,13 +2684,13 @@ impl ZaloGuiApp {
             sticker_search_results: Vec::new(),
             sticker_search_loading: false,
             last_sticker_search_dispatched: String::new(),
-            last_sticker_search_edit_at: std::time::Instant::now(),
+            last_sticker_search_edit_at: None,
             sticker_suggest_keywords: HashSet::new(),
             composer_sticker_cache: HashMap::new(),
             composer_sticker_loading: HashSet::new(),
             dismissed_sticker_suggest_for: String::new(),
             last_composer_text: String::new(),
-            last_composer_edit_at: std::time::Instant::now(),
+            last_composer_edit_at: None,
             composer_sticker_selected: None,
             composer_mention_selected: 0,
             dismissed_mention_suggest_for: String::new(),
@@ -2723,6 +2727,7 @@ impl ZaloGuiApp {
             group_jump_pending: None,
             script_tab: 0,
             script_list_cache: HashMap::new(),
+            script_privacy_cache: HashMap::new(),
             script_logs_cache: HashMap::new(),
             script_loading_threads: HashSet::new(),
             script_editing_id: None,
@@ -4031,6 +4036,7 @@ impl ZaloGuiApp {
         self.group_watch_cache.clear();
         self.group_stats_cache.clear();
         self.script_list_cache.clear();
+        self.script_privacy_cache.clear();
         self.script_editing_id = None;
         self.script_output.clear();
         self.group_note_loading.clear();
@@ -4197,6 +4203,7 @@ impl ZaloGuiApp {
                         self.group_watch_cache.clear();
                         self.group_stats_cache.clear();
                         self.script_list_cache.clear();
+                        self.script_privacy_cache.clear();
                         self.script_editing_id = None;
                         self.script_output.clear();
                         self.group_note_loading.clear();
@@ -4782,6 +4789,7 @@ impl ZaloGuiApp {
                     self.group_watch_cache.clear();
                     self.group_stats_cache.clear();
                     self.script_list_cache.clear();
+                    self.script_privacy_cache.clear();
                     self.script_editing_id = None;
                     self.script_output.clear();
                     self.group_note_loading.clear();
@@ -4840,6 +4848,7 @@ impl ZaloGuiApp {
                     self.group_watch_cache.clear();
                     self.group_stats_cache.clear();
                     self.script_list_cache.clear();
+                    self.script_privacy_cache.clear();
                     self.script_editing_id = None;
                     self.script_output.clear();
                     self.group_note_loading.clear();
@@ -5791,12 +5800,17 @@ impl ZaloGuiApp {
                             }
                         }
                         self.friend_status_map.remove(&user_id);
+                        self.mark_friend_status_checked(&user_id);
                     } else {
                         self.set_friend_status(&user_id, status);
                         if let Some(onl) = online {
                             self.user_online_map.insert(user_id.clone(), onl);
                         }
                     }
+                }
+                GuiEvent::FriendStatusCheckFailed { user_id } => {
+                    self.checking_friend_status.remove(&user_id);
+                    self.mark_friend_status_checked(&user_id);
                 }
                 GuiEvent::PhoneLookupSuccess(res) => {
                     self.phone_lookup_loading = false;
@@ -6823,7 +6837,9 @@ impl eframe::App for ZaloGuiApp {
         drop(self.windows_tray.take());
         #[cfg(not(windows))]
         self.settings.save();
-        std::process::exit(0);
+        if !crate::updater::has_pending_portable_relaunch() {
+            std::process::exit(0);
+        }
     }
 }
 
@@ -8319,12 +8335,16 @@ impl ZaloGuiApp {
         }
     }
 
+    fn mark_friend_status_checked(&mut self, user_id: &str) {
+        self.friend_status_checked_at
+            .insert(user_id.to_string(), std::time::Instant::now());
+    }
+
     /// Single writer for a user's friendship status: keeps the header map, the phone-lookup
     /// card and the re-check timestamp in step.
     fn set_friend_status(&mut self, user_id: &str, status: crate::chat::FriendshipStatus) {
         self.friend_status_map.insert(user_id.to_string(), status);
-        self.friend_status_checked_at
-            .insert(user_id.to_string(), std::time::Instant::now());
+        self.mark_friend_status_checked(user_id);
         if let Some(prof) = self.phone_lookup_result.as_mut() {
             if prof.user_id == user_id {
                 prof.friendship = status;

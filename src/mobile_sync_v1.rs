@@ -2179,7 +2179,16 @@ async fn fetch_znoise_batch(
         {
             Ok(resp) => {
                 let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-                return Ok(dec);
+                let expect_entries = !f_slice.is_empty() || !g_slice.is_empty();
+                match validate_znoise_response(&dec, expect_entries) {
+                    Ok(()) => return Ok(dec),
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt == 1 {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 last_err = Some(e);
@@ -2191,6 +2200,37 @@ async fn fetch_znoise_batch(
     }
     let err = last_err.unwrap_or_else(|| anyhow::anyhow!("không có phản hồi /api/znoise"));
     Err(err).context("tra cứu mã hội thoại (/api/znoise) thất bại")
+}
+
+/// Validate a decoded `/api/znoise` response payload before resolving conversation IDs.
+///
+/// Rejects non-zero `error_code` values and responses missing both `fids` and `gids`
+/// arrays when the request asked for one or more IDs, preventing silent 200-thread gaps.
+pub fn validate_znoise_response(dec: &serde_json::Value, expect_entries: bool) -> Result<()> {
+    let ec = dec
+        .get("error_code")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if ec != 0 {
+        let msg = dec
+            .get("error_message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        anyhow::bail!("POST /api/znoise trả lỗi error_code={ec}: {msg}");
+    }
+    let data = dec.get("data").unwrap_or(dec);
+    let has_arrays = data
+        .get("fids")
+        .and_then(serde_json::Value::as_array)
+        .is_some()
+        || data
+            .get("gids")
+            .and_then(serde_json::Value::as_array)
+            .is_some();
+    if expect_entries && !has_arrays {
+        anyhow::bail!("POST /api/znoise thiếu danh sách fids/gids");
+    }
+    Ok(())
 }
 
 /// Resolve numeric friend and group IDs from unpacked V1 databases via `/api/znoise`,
@@ -2482,6 +2522,7 @@ pub async fn import_mobile_backup_container_v1_with_meta(
         anyhow::bail!("khóa mã hóa gói đồng bộ trống");
     }
 
+    let admission_wipe = crate::account_manager::history_wipe_epoch();
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let my_name = s
         .login
@@ -2641,6 +2682,12 @@ pub async fn import_mobile_backup_container_v1_with_meta(
     };
 
     let summary = tokio::task::spawn_blocking(move || -> Result<V1IngestSummary> {
+        let _wipe_lock = crate::account_manager::lock_history_wipe();
+        if crate::account_manager::history_wipe_epoch() != admission_wipe
+            || (!uin_for_db.is_empty() && uin_for_db != crate::account_manager::active_uin())
+        {
+            return Ok(V1IngestSummary::default());
+        }
         let mut store = MessageStore::open(&db_path)
             .with_context(|| format!("không mở được cơ sở dữ liệu tài khoản {db_path}"))?;
         let summary = ingest_v1_chat_databases(&mut store, &files_for_db, &ctx)?;

@@ -64,21 +64,33 @@ pub const CMD_SYNC_REQUEST: u16 = 590;
 pub const CMD_SYNC_ACK_DELETE: u16 = 591;
 pub const CMD_SYNC_MOBILE_WAKE_UP: u16 = 592;
 
-static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
+static WS_OUTBOUND_TX: std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>> =
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WS_ACTIVE_CONN_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
 pub fn is_connected() -> bool {
     WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-struct ActiveConnGuard(bool);
+struct ActiveConnGuard {
+    active: bool,
+    conn_id: u64,
+}
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        if self.0 {
-            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.active
+            && WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::SeqCst) == self.conn_id
+        {
+            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut guard) = WS_OUTBOUND_TX.lock() {
+                if guard.as_ref().is_some_and(|(id, _)| *id == self.conn_id) {
+                    *guard = None;
+                }
+            }
         }
     }
 }
@@ -87,7 +99,7 @@ impl Drop for ActiveConnGuard {
 pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
     let frame = encode_frame(cmd, sub_cmd, version, data);
     if let Ok(guard) = WS_OUTBOUND_TX.lock() {
-        if let Some(ref tx) = *guard {
+        if let Some((_, ref tx)) = *guard {
             return tx.send(frame).is_ok();
         }
     }
@@ -227,43 +239,73 @@ fn percent_decode(s: &str) -> String {
 
 /// Inflate a decrypted payload.
 ///
-/// [O] The server sends **gzip** (`1f 8b 08 …`) for `encrypt` 2/3; the JS side calls a generic
-/// `inflate` helper that sniffs the container. Older captures decoded zlib, so try gzip first
-/// (by magic), then zlib, then raw deflate.
-fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
+/// Hard decompression ceiling per WebSocket frame payload (32 MiB).
+pub const MAX_WS_INFLATE_BYTES: usize = 32 * 1024 * 1024;
+
+enum InflateAttempt {
+    Ok(Vec<u8>),
+    LimitExceeded,
+    DecodeErr(anyhow::Error),
+}
+
+fn read_bounded_inflate<R: std::io::Read>(reader: R, max_bytes: usize) -> InflateAttempt {
     use std::io::Read;
+    let mut out = Vec::new();
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    if let Err(e) = limited.read_to_end(&mut out) {
+        return InflateAttempt::DecodeErr(e.into());
+    }
+    if out.len() > max_bytes {
+        return InflateAttempt::LimitExceeded;
+    }
+    InflateAttempt::Ok(out)
+}
+
+/// Decompress a gzip, zlib, or raw-deflate compressed payload up to `max_bytes`.
+///
+/// # Errors
+/// Returns an error if decompression fails, yields empty output, or exceeds `max_bytes`.
+pub fn inflate_bounded(buf: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     if trace_on() {
         let head: String = buf.iter().take(12).map(|b| format!("{b:02x}")).collect();
         trace(format!("inflate input {} bytes head={head}", buf.len()));
     }
-    let attempts: [(&str, fn(&[u8]) -> Box<dyn Read + '_>); 2] = [
-        ("gzip", |b| Box::new(flate2::read::GzDecoder::new(b))),
-        ("zlib", |b| Box::new(flate2::read::ZlibDecoder::new(b))),
-    ];
-    let order: [usize; 2] = if buf.starts_with(&[0x1f, 0x8b]) {
-        [0, 1]
-    } else {
-        [1, 0]
-    };
+    let gzip_first = buf.starts_with(&[0x1f, 0x8b]);
     let mut last_err: Option<anyhow::Error> = None;
-    for idx in order {
-        let (name, make) = attempts[idx];
-        let mut out = Vec::new();
-        match make(buf).read_to_end(&mut out) {
-            Ok(_) if !out.is_empty() => {
+    let order = if gzip_first { [true, false] } else { [false, true] };
+    for try_gzip in order {
+        let (name, res) = if try_gzip {
+            ("gzip", read_bounded_inflate(flate2::read::GzDecoder::new(buf), max_bytes))
+        } else {
+            ("zlib", read_bounded_inflate(flate2::read::ZlibDecoder::new(buf), max_bytes))
+        };
+        match res {
+            InflateAttempt::Ok(out) if !out.is_empty() => {
                 trace(format!("inflate ok via {name}: {} -> {} bytes", buf.len(), out.len()));
                 return Ok(out);
             }
-            Ok(_) => last_err = Some(anyhow!("{name}: empty output")),
-            Err(e) => last_err = Some(anyhow!("{name}: {e}")),
+            InflateAttempt::Ok(_) => last_err = Some(anyhow!("{name}: empty output")),
+            InflateAttempt::LimitExceeded => {
+                bail!("dữ liệu WebSocket giải nén vượt giới hạn {max_bytes} byte");
+            }
+            InflateAttempt::DecodeErr(e) => last_err = Some(anyhow!("{name}: {e}")),
         }
     }
-    let mut out = Vec::new();
-    flate2::read::DeflateDecoder::new(buf).read_to_end(&mut out)?;
-    if out.is_empty() {
-        return Err(last_err.unwrap_or_else(|| anyhow!("empty inflate output")));
+    match read_bounded_inflate(flate2::read::DeflateDecoder::new(buf), max_bytes) {
+        InflateAttempt::Ok(out) if !out.is_empty() => Ok(out),
+        InflateAttempt::Ok(_) => Err(last_err.unwrap_or_else(|| anyhow!("empty inflate output"))),
+        InflateAttempt::LimitExceeded => {
+            bail!("dữ liệu WebSocket giải nén vượt giới hạn {max_bytes} byte");
+        }
+        InflateAttempt::DecodeErr(e) => Err(e),
     }
-    Ok(out)
+}
+
+/// [O] The server sends **gzip** (`1f 8b 08 …`) for `encrypt` 2/3; the JS side calls a generic
+/// `inflate` helper that sniffs the container. Older captures decoded zlib, so try gzip first
+/// (by magic), then zlib, then raw deflate.
+fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
+    inflate_bounded(buf, MAX_WS_INFLATE_BYTES)
 }
 
 /// AES-GCM with a 16-byte nonce: `iv(16) | aad(16) | ciphertext||tag(16)`.
@@ -566,7 +608,14 @@ async fn run_once(
         h.insert(USER_AGENT, HeaderValue::from_static(UA));
     }
 
-    let (mut ws, resp) = match connect_async(req).await {
+    let connect_res = tokio::select! {
+        biased;
+        _ = tx.closed() => return Ok("receiver dropped".into()),
+        res = tokio::time::timeout(Duration::from_secs(20), connect_async(req)) => {
+            res.map_err(|_| anyhow!("hết thời gian chờ kết nối WebSocket (20s)"))?
+        }
+    };
+    let (mut ws, resp) = match connect_res {
         Ok(pair) => pair,
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             let mut detail = format!("handshake status {}", resp.status());
@@ -580,6 +629,7 @@ async fn run_once(
     trace(format!("handshake {}", resp.status()));
 
     const MAX_PENDING_OUTBOUND: usize = 32;
+    const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
     let mut cipher_key: Option<Vec<u8>> = None;
     let mut authed = false;
     let mut pending_outbound: Vec<Vec<u8>> = Vec::new();
@@ -591,11 +641,22 @@ async fn run_once(
     // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
     // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let _conn_guard = ActiveConnGuard(role == SocketRole::Active);
+    let conn_id = if role == SocketRole::Active {
+        if tx.is_closed() {
+            return Ok("receiver dropped".into());
+        }
+        WS_ACTIVE_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    } else {
+        0
+    };
+    let _conn_guard = ActiveConnGuard {
+        active: role == SocketRole::Active,
+        conn_id,
+    };
     let _out_tx = match role {
         SocketRole::Active => {
             if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
-                *g = Some(out_tx);
+                *g = Some((conn_id, out_tx));
             }
             None
         }
@@ -612,13 +673,17 @@ async fn run_once(
                 if authed {
                     let body = json!({ "eventId": now_ms() });
                     let f = encode_frame(CMD_PING, SUB_KEEP_CONNECTION, 1, Some(&body));
-                    ws.send(Message::Binary(f.into())).await?;
+                    tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(f.into())))
+                        .await
+                        .map_err(|_| anyhow!("hết thời gian gửi ping WebSocket"))??;
                     trace("-> ping");
                 }
             }
             Some(frame) = out_rx.recv() => {
                 if authed {
-                    ws.send(Message::Binary(frame.into())).await?;
+                    tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(frame.into())))
+                        .await
+                        .map_err(|_| anyhow!("hết thời gian gửi khung WebSocket"))??;
                     trace("-> outbound ws frame");
                 } else if pending_outbound.len() < MAX_PENDING_OUTBOUND {
                     pending_outbound.push(frame);
@@ -639,7 +704,9 @@ async fn run_once(
                         continue;
                     }
                     Message::Ping(p) => {
-                        ws.send(Message::Pong(p)).await?;
+                        tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(Message::Pong(p)))
+                            .await
+                            .map_err(|_| anyhow!("hết thời gian gửi pong WebSocket"))??;
                         continue;
                     }
                     Message::Close(c) => return Ok(format!("close {c:?}")),
@@ -677,8 +744,10 @@ async fn run_once(
                         return Err(anyhow!("auth rejected: {text}"));
                     }
                     authed = true;
-                    if role == SocketRole::Active {
-                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if role == SocketRole::Active
+                        && WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::SeqCst) == conn_id
+                    {
+                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     let _ = tx.send(WsEvent { cmd, sub_cmd, version, payload: auth.clone() });
 
@@ -686,14 +755,23 @@ async fn run_once(
                         let id = format!("req_{req_id}");
                         req_id += 1;
                         let cursor = queue_cursors.get(&(qcmd, qsub));
-                        ws.send(Message::Binary(
-                            pull_frame_with_cursor(qcmd, qsub, &id, cursor).into(),
-                        ))
-                        .await?;
+                        tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            ws.send(Message::Binary(
+                                pull_frame_with_cursor(qcmd, qsub, &id, cursor).into(),
+                            )),
+                        )
+                        .await
+                        .map_err(|_| anyhow!("hết thời gian gửi pull WebSocket"))??;
                         trace(format!("-> pull {qcmd}_{qsub} {id}"));
                     }
                     for queued in pending_outbound.drain(..) {
-                        ws.send(Message::Binary(queued.into())).await?;
+                        tokio::time::timeout(
+                            WS_SEND_TIMEOUT,
+                            ws.send(Message::Binary(queued.into())),
+                        )
+                        .await
+                        .map_err(|_| anyhow!("hết thời gian gửi hàng đợi WebSocket"))??;
                         trace("-> flushed queued outbound ws frame");
                     }
                     continue;

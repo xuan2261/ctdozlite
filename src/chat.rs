@@ -3537,10 +3537,7 @@ pub async fn send_attachment_in_layout(
                             kind: crate::message_model::MessageKind::Video,
                             link_url: Some(file_url),
                             link_thumb: (!thumb_url.is_empty()).then_some(thumb_url),
-                            link_title: Some(format!(
-                                "{file_name} ({})",
-                                format_file_size(total_size)
-                            )),
+                            link_title: Some(file_name.clone()),
                             link_desc: (!caption.trim().is_empty())
                                 .then(|| caption.trim().to_string()),
                             link_src: Some("Video Zalo".into()),
@@ -3645,12 +3642,17 @@ pub async fn send_attachment_in_layout(
         is_outgoing: true,
         ts: client_id as i64,
         delivery: crate::message_model::DeliveryState::ServerAccepted,
+        kind: if is_video {
+            crate::message_model::MessageKind::Video
+        } else {
+            crate::message_model::MessageKind::File
+        },
         link_url: if final_url.is_empty() {
             None
         } else {
             Some(final_url)
         },
-        link_title: Some(format!("{file_name} ({})", format_file_size(total_size))),
+        link_title: Some(file_name),
         link_desc: if caption.trim().is_empty() {
             None
         } else {
@@ -4618,9 +4620,14 @@ pub async fn fetch_sticker_store_packs(s: &Session) -> Result<Vec<StickerPackInf
     let raw_bytes = cdn_resp.bytes().await?;
     let json_text = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
         use std::io::Read;
-        let mut gz = flate2::read::GzDecoder::new(&raw_bytes[..]);
+        const MAX_STICKER_JSON: usize = 16 * 1024 * 1024;
+        let gz = flate2::read::GzDecoder::new(&raw_bytes[..]);
         let mut out = String::new();
-        gz.read_to_string(&mut out)?;
+        gz.take((MAX_STICKER_JSON + 1) as u64).read_to_string(&mut out)?;
+        anyhow::ensure!(
+            out.len() <= MAX_STICKER_JSON,
+            "danh mục nhãn dán vượt quá giới hạn giải nén"
+        );
         out
     } else {
         String::from_utf8_lossy(&raw_bytes).into_owned()
@@ -8164,6 +8171,131 @@ pub fn is_safe_external_image_url(url: &str) -> bool {
     true
 }
 
+/// Sanitize an external link so only explicit web URLs (`http://`/`https://` or bare domain) open in browsers.
+///
+/// Rejects `file://`, Windows UNC shares (`\\`), local drive/Unix paths, `javascript:`, and whitespace/control payloads.
+pub fn sanitize_external_web_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://")
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with('/')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':')
+    {
+        return None;
+    }
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains('.')
+        && !trimmed.contains("://")
+        && !trimmed.contains('\\')
+        && !trimmed.contains(':')
+    {
+        format!("https://{trimmed}")
+    } else {
+        return None;
+    };
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    let scheme = parsed.scheme();
+    if (scheme == "http" || scheme == "https") && parsed.host_str().is_some_and(|h| !h.is_empty()) {
+        Some(parsed.into())
+    } else {
+        None
+    }
+}
+
+/// True only when `url` uses `https://` and resolves to a trusted Zalo or ZDN media host.
+pub fn is_safe_voice_download_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "https" && crate::session::is_trusted_zalo_download_host(url)
+}
+
+/// Build a safe local voice-cache filename bounded to allowlisted audio extensions.
+///
+/// Prevents remote attachments from landing with `.exe`/`.bat`/`.lnk`/`.vbs` extensions
+/// or path traversal characters in `msg_id`.
+pub fn sanitize_voice_cache_filename(msg_id: &str, raw_file_name: &str, url: &str) -> String {
+    let safe_id: String = msg_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "msg".to_string()
+    } else {
+        safe_id
+    };
+    let clean = resolve_attachment_file_name(Some(raw_file_name), raw_file_name, url);
+    let url_path = url.split(['?', '#']).next().unwrap_or(url);
+    let url_name = url_path.rsplit('/').next().unwrap_or("");
+    let ext = {
+        let e1 = attachment_file_extension(&clean);
+        if !e1.is_empty() {
+            e1
+        } else {
+            attachment_file_extension(url_name)
+        }
+    };
+    let safe_ext = match ext.as_str() {
+        "m4a" | "mp3" | "wav" | "ogg" | "aac" | "amr" | "opus" => ext.as_str(),
+        _ => "m4a",
+    };
+    format!("voice_{safe_id}.{safe_ext}")
+}
+
+/// Strip a trailing formatted file-size suffix such as `" (183.1 KB)"` or `" (1.4 MB)"`,
+/// while keeping genuine parenthesized filename suffixes like `"report (final).pdf"` or `"photo (2).jpg"`.
+fn strip_trailing_size_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    let Some(without_close) = trimmed.strip_suffix(')') else {
+        return trimmed;
+    };
+    let Some((base, inner)) = without_close.rsplit_once(" (") else {
+        return trimmed;
+    };
+    let base = base.trim_end();
+    if base.is_empty() {
+        return trimmed;
+    }
+    let Some((num, unit)) = inner.trim().split_once(' ') else {
+        return trimmed;
+    };
+    let num = num.trim();
+    let unit = unit.trim();
+    let valid_unit = matches!(unit, "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB");
+    let valid_num = !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().any(|b| b.is_ascii_digit());
+    if valid_unit && valid_num {
+        base
+    } else {
+        trimmed
+    }
+}
+
+/// Extract the lowercase extension (without leading dot) from an attachment filename,
+/// ignoring any trailing `" (<size>)"` suffix. Returns empty string if extensionless.
+pub fn attachment_file_extension(file_name: &str) -> String {
+    let clean = strip_trailing_size_suffix(file_name).trim();
+    let Some((stem, ext)) = clean.rsplit_once('.') else {
+        return String::new();
+    };
+    let ext = ext.trim();
+    if stem.is_empty() || ext.is_empty() || ext.chars().any(char::is_whitespace) {
+        return String::new();
+    }
+    ext.to_ascii_lowercase()
+}
+
 /// Sanitize and resolve the original sender filename for a Zalo file attachment (#74),
 /// ensuring `/renewMedia` URLs never overwrite the sender's real filename.
 pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) -> String {
@@ -8183,10 +8315,12 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
 
     fn strip_prefix_tag(s: &str) -> &str {
         let t = s.trim();
-        t.strip_prefix("[Tập tin]")
+        let stripped = t
+            .strip_prefix("[Tập tin]")
             .or_else(|| t.strip_prefix("[Chia sẻ]"))
             .map(str::trim)
-            .unwrap_or(t)
+            .unwrap_or(t);
+        strip_trailing_size_suffix(stripped)
     }
 
     let raw_candidate = title

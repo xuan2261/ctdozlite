@@ -7,7 +7,7 @@ Operating guide for AI agents and humans working in this repository.
 `ctdozlite` (`zalo-rust`) is a native Zalo desktop client written in Rust: `egui` GUI, `ratatui` TUI, a Tokio worker for network I/O, and a local SQLite message store. No Node.js, no Electron, no Chromium.
 
 - Repository: <https://github.com/ctdoteam1110/ctdozlite>
-- Rust 1.75+ / edition 2021
+- Rust stable (1.97+ required by `Cargo.lock` dependencies; edition 2021)
 - Product docs are Vietnamese (`docs/`, `README.md`); engineering standards are English (`docs/standards/`)
 
 ## Commands
@@ -15,8 +15,12 @@ Operating guide for AI agents and humans working in this repository.
 | Task | Command |
 | :--- | :--- |
 | Build (debug) | `cargo build --locked` |
-| Build (release binary) | `cargo build --release --locked --bin zalo-rust` |
+| Build (release binary) | `cargo build --release --locked --bin ctdozlite` |
 | Test | `cargo test --locked` |
+| Native video codec tests | `cargo test --locked --manifest-path crates/native-video-codec/Cargo.toml` |
+| Native video ingress tests | `cargo test --locked --manifest-path crates/native-video-ingress/Cargo.toml` |
+| Native video capture tests | `cargo test --locked --manifest-path crates/native-video-capture/Cargo.toml` |
+| Repository invariants | `python3 scripts/check_invariants.py` |
 | Format | `cargo fmt --all` |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Run GUI | `cargo run -- --gui` |
@@ -31,7 +35,7 @@ Operating guide for AI agents and humans working in this repository.
 | `src/main.rs` | CLI entry; selects GUI or TUI mode |
 | `src/lib.rs` | Library surface shared by binaries and tests |
 | `src/gui.rs`, `src/gui/` | egui app shell, worker bridge, messages, modals, theme, stickers, workspace |
-| `src/gui/worker.rs` | Tokio runtime; `WorkerCmd` / `WorkerEvent` boundary between UI and network |
+| `src/gui/worker.rs` | Tokio runtime; `WorkerCmd` / `GuiEvent` boundary between UI and network |
 | `src/tui.rs`, `src/ui.rs` | ratatui terminal client |
 | `src/chat.rs` | Message and thread operations against the Zalo chat API |
 | `src/session.rs` | `session.json`, cookies, service map, request signing and params |

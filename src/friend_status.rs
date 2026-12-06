@@ -10,13 +10,14 @@ pub const NON_FRIEND_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Decides whether the cached `status` (last confirmed `age` ago) must be fetched again.
 ///
-/// `Friend` is final for the session. Everything else (pending, stranger, unknown) can flip
-/// at any moment, so it is re-checked once the entry is older than the interval.
+/// `Friend` is final for the session. Everything else (pending, stranger, unknown, or a
+/// failed check with no status) can flip at any moment, so it is re-checked once the last
+/// attempt is older than the interval; a user never checked at all is fetched at once.
 pub fn needs_refresh(status: Option<FriendshipStatus>, age: Option<Duration>) -> bool {
     match (status, age) {
-        (None, _) | (_, None) => true,
+        (_, None) => true,
         (Some(FriendshipStatus::Friend), _) => false,
-        (Some(_), Some(age)) => age >= NON_FRIEND_RECHECK_INTERVAL,
+        (_, Some(age)) => age >= NON_FRIEND_RECHECK_INTERVAL,
     }
 }
 

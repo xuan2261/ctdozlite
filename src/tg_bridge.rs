@@ -129,11 +129,15 @@ impl TgClient {
             .get(self.url("getUpdates"))
             .query(&[("offset", offset.to_string()), ("timeout", timeout_secs.to_string())])
             .send()
-            .await?;
+            .await
+            .map_err(|e| anyhow::anyhow!("getUpdates request failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
             anyhow::bail!("telegram getUpdates HTTP {}", resp.status());
         }
-        let v: serde_json::Value = resp.json().await?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("getUpdates decode failed: {}", e.without_url()))?;
         if v.get("ok").and_then(|o| o.as_bool()) != Some(true) {
             anyhow::bail!("telegram getUpdates ok=false");
         }
@@ -156,8 +160,12 @@ impl TgClient {
             .post(self.url("createForumTopic"))
             .json(&serde_json::json!({"chat_id": chat, "name": name}))
             .send()
-            .await?;
-        let v: serde_json::Value = resp.json().await?;
+            .await
+            .map_err(|e| anyhow::anyhow!("createForumTopic request failed: {}", e.without_url()))?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("createForumTopic decode failed: {}", e.without_url()))?;
         v.pointer("/result/message_thread_id")
             .and_then(|m| m.as_i64())
             .ok_or_else(|| anyhow::anyhow!("createForumTopic failed: {}", v.to_string().chars().take(200).collect::<String>()))
@@ -284,8 +292,18 @@ impl TgClient {
         if let Some(r) = reply_to {
             body["reply_parameters"] = serde_json::json!({"message_id": r});
         }
-        let resp = self.client.post(self.url("sendMessage")).json(&body).send().await?;
-        Self::msg_id(&resp.json::<serde_json::Value>().await?)
+        let resp = self
+            .client
+            .post(self.url("sendMessage"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("sendMessage request failed: {}", e.without_url()))?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("sendMessage decode failed: {}", e.without_url()))?;
+        Self::msg_id(&v)
     }
 
     /// Guess MIME from extension (offline-safe, no extra deps).
@@ -368,8 +386,12 @@ impl TgClient {
             .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
             .body(body)
             .send()
-            .await?;
-        let v: serde_json::Value = resp.json().await?;
+            .await
+            .map_err(|e| anyhow::anyhow!("{method} request failed: {}", e.without_url()))?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("{method} decode failed: {}", e.without_url()))?;
         let mid = Self::msg_id(&v)?;
         let fid = v
             .pointer("/result/photo/2/file_id")
@@ -487,6 +509,11 @@ pub async fn run_bridge_loop_full(
     dry_run: bool,
     media: bool,
 ) -> Result<()> {
+    if owner_id <= 0 {
+        anyhow::bail!(
+            "--tg-bridge yêu cầu --tg-owner <ID> hoặc biến môi trường TELEGRAM_OWNER_ID > 0"
+        );
+    }
     run_bridge_loop_inner(session, db_path, data_dir, quota_bytes, topic_map, owner_id, dry_run, media).await
 }
 
@@ -501,6 +528,11 @@ async fn run_bridge_loop_inner(
     dry_run: bool,
     media: bool,
 ) -> Result<()> {
+    if owner_id <= 0 {
+        anyhow::bail!(
+            "--tg-bridge yêu cầu --tg-owner <ID> hoặc biến môi trường TELEGRAM_OWNER_ID > 0"
+        );
+    }
     let token = std::env::var("TELEGRAM_BOT_TOKEN")
         .unwrap_or_default();
     if token.trim().is_empty() && !dry_run {
@@ -621,10 +653,7 @@ async fn run_bridge_loop_inner(
                 for u in updates {
                     tg_offset = tg_offset.max(u.update_id + 1);
                     let Some(msg) = u.message else { continue };
-                    // owner gate
-                    if owner_id != 0
-                        && msg.from.as_ref().map(|f| f.id).unwrap_or(0) != owner_id
-                    {
+                    if msg.from.as_ref().map(|f| f.id).unwrap_or(0) != owner_id {
                         continue;
                     }
                     // echo guard: our own forwarded messages start with sender line? We tag via caption; skip text starting with our marker is fragile — instead track sent ids in KV.
@@ -651,7 +680,8 @@ async fn run_bridge_loop_inner(
                         let fid = msg.photo.as_ref().and_then(|p| p.last()).map(|p| p.file_id.clone())
                             .or_else(|| msg.document.as_ref().map(|d| d.file_id.clone()))
                             .unwrap_or_default();
-                        let fname = msg.document.as_ref().map(|d| if d.file_name.is_empty() { "file.bin".to_string() } else { d.file_name.clone() }).unwrap_or_else(|| "photo.jpg".to_string());
+                        let raw_fname = msg.document.as_ref().map(|d| if d.file_name.is_empty() { "file.bin".to_string() } else { d.file_name.clone() }).unwrap_or_else(|| "photo.jpg".to_string());
+                        let fname = crate::chat::resolve_attachment_file_name(Some(&raw_fname), &raw_fname, "");
                         if !fid.is_empty() {
                             if let Ok(resp) = tg.client.get(tg.url("getFile")).query(&[("file_id", fid.as_str())]).send().await {
                                 if let Ok(v) = resp.json::<serde_json::Value>().await {
@@ -712,7 +742,13 @@ async fn run_bridge_loop_inner(
                     }
                 }
             }
-            Err(e) => eprintln!("[bridge] tg poll: {e}"),
+            Err(e) => {
+                let msg = match e.downcast::<reqwest::Error>() {
+                    Ok(re) => re.without_url().to_string(),
+                    Err(other) => other.to_string(),
+                };
+                eprintln!("[bridge] tg poll: {msg}");
+            }
         }
         if dry_run {
             eprintln!("[bridge dry] tick ok (tg poll attempted, no sends)");
@@ -755,21 +791,58 @@ pub async fn forward_zalo_to_tg(
         }]);
     }
     let url = url.unwrap();
+    if !crate::chat::is_safe_voice_download_url(&url) {
+        anyhow::bail!("từ chối tải media bridge từ URL không tin cậy");
+    }
     // Download Zalo CDN → buffer (quota-checked).
     let dir = bridge_dir(data_dir, &thread.id);
     std::fs::create_dir_all(&dir)?;
-    let fname = url
+    let raw_fname = url
         .split(['?', '#'])
         .next()
         .unwrap_or("file.bin")
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("file.bin")
-        .to_string();
-    let dest = dir.join(format!("{}_{fname}", msg.id.replace('/', "_")));
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()?;
-    let bytes = client.get(&url).send().await?.bytes().await?.to_vec();
+        .unwrap_or("file.bin");
+    let fname = crate::chat::resolve_attachment_file_name(Some(raw_fname), raw_fname, &url);
+    let safe_mid: String = msg
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let safe_mid = if safe_mid.is_empty() { "msg" } else { &safe_mid };
+    let dest = dir.join(format!("{safe_mid}_{fname}"));
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("bridge media download error: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("bridge media download HTTP {}", resp.status());
+    }
+    let max_bytes: usize = 50 * 1024 * 1024;
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            anyhow::bail!("tệp bridge vượt giới hạn 50 MB");
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow::anyhow!("bridge media read error: {}", e.without_url()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("tệp bridge vượt giới hạn 50 MB");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     ensure_quota(store, quota_bytes, bytes.len() as u64)?;
     std::fs::write(&dest, &bytes)?;
     let is_photo = matches!(

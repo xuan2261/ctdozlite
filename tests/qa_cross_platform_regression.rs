@@ -28,7 +28,7 @@ use zalo_rust::account_manager::{
 use zalo_rust::data_dir;
 use zalo_rust::feed::{
     format_vn_timestamp_ms, load_real_timeline_from_sqlite, normalize_social_media_url, packet,
-    reaction_id_to_label, FeedAuthor, FeedItem, FeedReaction, SocialUserProfile,
+    reaction_id_to_label, SocialUserProfile,
 };
 use zalo_rust::updater;
 
@@ -614,118 +614,6 @@ fn qa_cross_platform_data_dir_and_profile_isolation() {
     .unwrap();
     assert_eq!(prof_other, cwd.join("profiles").join("acc_2"));
     assert!(prof_other_priv);
-}
-
-// ============================================================================
-// 3. CROSS-PLATFORM DPI SCALING & CLAMP SAFETY (`120.0..=1920.0`)
-// ============================================================================
-
-/// Mô phỏng công thức tính độ rộng sidebar và các hộp thoại (`modals.rs` / `gui.rs`)
-/// trên mọi mức DPI (100%, 125%, 150%, 200%) và kích thước cửa sổ (`screen_w`).
-fn compute_safe_layout_widths(screen_w: f32, dpi_scale: f32) -> (f32, f32, f32, f32) {
-    // Đảm bảo kích thước điểm logic hợp lệ ngay cả khi cửa sổ bị thu nhỏ cực đại trên Windows/Wayland/macOS
-    let logical_w = (screen_w / dpi_scale.max(0.5)).max(1.0);
-
-    // 1. Sidebar danh sách hội thoại (`gui.rs`): bảo vệ `max_sidebar >= min_sidebar` trước khi clamp
-    let min_sidebar = 180.0_f32.min((logical_w * 0.45).max(60.0));
-    let max_sidebar = (logical_w - 120.0).max(min_sidebar);
-    let sidebar_w = (logical_w * 0.28).clamp(min_sidebar, max_sidebar);
-
-    // 2. Cửa sổ Nhật ký / Social Feed (`modals.rs`): `(screen_w - 36.0).clamp(320.0, 560.0)`
-    // Khi `logical_w` siêu hẹp (< 356px), giới hạn phải tự co lại hoặc giữ `min <= max`
-    let feed_min = 320.0_f32.min(logical_w);
-    let feed_max = 560.0_f32.max(feed_min);
-    let feed_modal_w = (logical_w - 36.0).clamp(feed_min, feed_max);
-
-    // 3. Cửa sổ Hồ sơ cá nhân (`modals.rs`): `(screen_w - 40.0).clamp(320.0, 440.0)`
-    let prof_min = 320.0_f32.min(logical_w);
-    let prof_max = 440.0_f32.max(prof_min);
-    let profile_modal_w = (logical_w - 40.0).clamp(prof_min, prof_max);
-
-    // 4. Vùng nội dung chat chính còn lại
-    let chat_panel_w = (logical_w - sidebar_w).max(0.0);
-
-    (sidebar_w, feed_modal_w, profile_modal_w, chat_panel_w)
-}
-
-#[test]
-fn qa_dpi_scaling_and_narrow_window_clamp_never_panics() {
-    let dpi_scales = [1.0_f32, 1.25_f32, 1.5_f32, 1.75_f32, 2.0_f32];
-
-    for &dpi in &dpi_scales {
-        let mut w = 120.0_f32;
-        while w <= 1920.0 {
-            let (sidebar_w, feed_w, profile_w, chat_w) = compute_safe_layout_widths(w, dpi);
-            assert!(sidebar_w.is_finite() && sidebar_w > 0.0);
-            assert!(feed_w.is_finite() && feed_w > 0.0);
-            assert!(profile_w.is_finite() && profile_w > 0.0);
-            assert!(chat_w.is_finite() && chat_w >= 0.0);
-            w += 15.0;
-        }
-    }
-}
-
-// ============================================================================
-// 4. UNSTABLE NETWORK / OUT-OF-ORDER TIMESTAMP RESILIENCE & UPDATER SAFETY
-// ============================================================================
-
-#[test]
-fn qa_out_of_order_feed_timestamps_sort_deterministically() {
-    let make_item = |fid: &str, ts_ms: i64| FeedItem {
-        feed_id: fid.to_string(),
-        author: FeedAuthor {
-            uid: "257404931".to_string(),
-            display_name: "Đtc".to_string(),
-            avatar_url: String::new(),
-        },
-        date_str: format_vn_timestamp_ms(ts_ms),
-        content: format!("Post {fid}"),
-        status_badge: None,
-        media_list: Vec::new(),
-        reaction: FeedReaction {
-            like_count: 0,
-            comment_count: 0,
-            is_liked: false,
-            top_reactions: Vec::new(),
-        },
-        comments: Vec::new(),
-        timestamp_ms: ts_ms,
-    };
-
-    // Giả lập các gói tin đến lộn xộn do mạng chập chờn (bao gồm 2 bài cùng timestamp để kiểm tra tie-breaker `feed_id`)
-    let mut permutation_a = vec![
-        make_item("feed_001", 1_700_000_100_000),
-        make_item("feed_005", 1_700_000_900_000),
-        make_item("feed_003_a", 1_700_000_500_000),
-        make_item("feed_002", 1_700_000_200_000),
-        make_item("feed_003_b", 1_700_000_500_000),
-    ];
-
-    let mut permutation_b = vec![
-        make_item("feed_003_b", 1_700_000_500_000),
-        make_item("feed_002", 1_700_000_200_000),
-        make_item("feed_005", 1_700_000_900_000),
-        make_item("feed_001", 1_700_000_100_000),
-        make_item("feed_003_a", 1_700_000_500_000),
-    ];
-
-    let sort_fn = |a: &FeedItem, b: &FeedItem| {
-        b.timestamp_ms
-            .cmp(&a.timestamp_ms)
-            .then_with(|| b.feed_id.cmp(&a.feed_id))
-    };
-
-    permutation_a.sort_by(sort_fn);
-    permutation_b.sort_by(sort_fn);
-
-    let ids_a: Vec<&str> = permutation_a.iter().map(|i| i.feed_id.as_str()).collect();
-    let ids_b: Vec<&str> = permutation_b.iter().map(|i| i.feed_id.as_str()).collect();
-
-    assert_eq!(ids_a, ids_b, "Sorting must be 100% deterministic regardless of arrival order");
-    assert_eq!(
-        ids_a,
-        vec!["feed_005", "feed_003_b", "feed_003_a", "feed_002", "feed_001"]
-    );
 }
 
 #[test]

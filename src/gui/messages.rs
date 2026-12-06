@@ -360,44 +360,15 @@ pub(super) fn render_call_card_widget(
     action
 }
 
-/// Open a URL in the user's default system browser. Trả `Err` thân thiện để
-/// caller toast cho user thay vì fail im lặng (#107).
+/// Open a URL in the user's default system browser.
 pub(super) fn open_external_url(url: &str) -> Result<(), String> {
     open_external_url_with_monitor(url, true)
 }
 
-/// Mở URL; `monitor_exit=true` thì spawn watcher báo lỗi khi opener exit fail
-/// (xdg-open start được nhưng không mở được URL vẫn toast, #2311).
-pub(super) fn open_external_url_with_monitor(
-    url: &str,
+fn spawn_os_open(
+    target: &str,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] monitor_exit: bool,
 ) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("Liên kết trống".into());
-    }
-
-    let is_local_file = trimmed.starts_with("file://")
-        || std::path::Path::new(trimmed).exists()
-        || (trimmed.len() >= 3
-            && trimmed.as_bytes()[1] == b':'
-            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'))
-        || trimmed.starts_with(r"\\")
-        || (cfg!(unix) && trimmed.starts_with('/'));
-
-    // Chuẩn hoá link không scheme (www.x, x.com/abc) thay vì bỏ qua im lặng.
-    let owned;
-    let target = if is_local_file {
-        owned = trimmed.strip_prefix("file://").unwrap_or(trimmed).to_string();
-        &owned
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed
-    } else if trimmed.contains('.') && !trimmed.contains(' ') && !trimmed.contains("://") {
-        owned = format!("https://{trimmed}");
-        &owned
-    } else {
-        return Err(format!("Không mở được liên kết: {trimmed}"));
-    };
     #[cfg(target_os = "windows")]
     {
         #[link(name = "shell32")]
@@ -424,10 +395,6 @@ pub(super) fn open_external_url_with_monitor(
                 5, // SW_SHOW
             )
         };
-        // ShellExecuteW trả <= 32 khi lỗi (không có handler, bị chặn AV/policy).
-        // Không fallback qua `cmd /C start`: cmd diễn giải `&` trong URL thành
-        // toán tử shell (`https://x/?a=1&calc` → chạy `calc`). Trả lỗi để caller
-        // hiện toast thay vì thực thi lệnh ngoài ý muốn.
         if rc > 32 {
             return Ok(());
         }
@@ -445,8 +412,6 @@ pub(super) fn open_external_url_with_monitor(
         match std::process::Command::new("xdg-open").arg(target).spawn() {
             Ok(mut child) => {
                 if monitor_exit {
-                    // Free function không có GuiTx: watcher log stderr; launch-fail
-                    // vẫn trả Err để caller toast ngay (#2311).
                     std::thread::spawn(move || {
                         if let Ok(status) = child.wait() {
                             if !status.success() {
@@ -460,6 +425,26 @@ pub(super) fn open_external_url_with_monitor(
             Err(e) => Err(format!("Không mở được liên kết ({e})")),
         }
     }
+}
+
+/// Open an explicit locally cached media file via the OS handler (rejects UNC shares and directories).
+pub(crate) fn open_local_cached_file(path: &std::path::Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || !path.is_file() {
+        return Err("Tệp cục bộ không hợp lệ hoặc không tồn tại".into());
+    }
+    spawn_os_open(raw.as_ref(), false)
+}
+
+/// Open a validated web URL (`http://`/`https://` only); rejects local file paths, `file://`, and UNC shares.
+pub(super) fn open_external_url_with_monitor(
+    url: &str,
+    monitor_exit: bool,
+) -> Result<(), String> {
+    let Some(target) = crate::chat::sanitize_external_web_url(url) else {
+        return Err("Liên kết không hợp lệ (chỉ hỗ trợ http:// hoặc https://)".into());
+    };
+    spawn_os_open(&target, monitor_exit)
 }
 
 /// Native OS folder-picker dialog. Dùng cho chọn thư mục (download dir, data
@@ -1494,10 +1479,15 @@ pub fn parse_inline_md_runs(text: &str, zalo_bold: bool) -> Vec<InlineMdRun> {
         if let Some((0, rb_idx, rp_idx)) = next_link {
             let label = &rest[1..rb_idx];
             let url = &rest[rb_idx + 2..rp_idx];
-            runs.push(InlineMdRun::Link {
-                label: label.trim_matches('*').trim_matches('`').to_string(),
-                url: url.to_string(),
-            });
+            let lower_u = url.trim().to_ascii_lowercase();
+            if lower_u.starts_with("http://") || lower_u.starts_with("https://") {
+                runs.push(InlineMdRun::Link {
+                    label: label.trim_matches('*').trim_matches('`').to_string(),
+                    url: url.trim().to_string(),
+                });
+            } else {
+                push_plain_run(&mut runs, label);
+            }
             rest = &rest[rp_idx + 1..];
             continue;
         }
@@ -1856,7 +1846,10 @@ fn render_markdown_inline_rich_opts(
         let mut chunk = egui::text::LayoutJob::default();
         for run in &runs {
             match run {
-                InlineMdRun::Link { label, url } => {
+                InlineMdRun::Link { label, url }
+                    if url.to_ascii_lowercase().starts_with("http://")
+                        || url.to_ascii_lowercase().starts_with("https://") =>
+                {
                     if !chunk.is_empty() {
                         ui.add(egui::Label::new(std::mem::take(&mut chunk)).wrap());
                     }
@@ -1879,6 +1872,15 @@ fn render_markdown_inline_rich_opts(
                     {
                         let _ = open_external_url(url);
                     }
+                }
+                InlineMdRun::Link { label, .. } => {
+                    append_md_run_to_job(
+                        &mut chunk,
+                        &InlineMdRun::Plain(label.clone()),
+                        base_size,
+                        base_color,
+                        pal,
+                    );
                 }
                 InlineMdRun::Mention(s) if !is_all_mention(s) => {
                     if !chunk.is_empty() {
@@ -3456,13 +3458,8 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
         trimmed,
         msg.link_url.as_deref().unwrap_or_default(),
     );
-    let ext = name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if ext.is_empty() || ext == name.to_ascii_lowercase() {
+    let ext = crate::chat::attachment_file_extension(&name);
+    if ext.is_empty() {
         return Some(AttachmentKind::GenericFile);
     }
     if crate::chat::is_video_file_extension(&ext) {
@@ -4127,12 +4124,7 @@ fn render_voice_card(
 /// Extensions whose text can be extracted in-app (matches `doc_preview::extract_text`).
 pub(super) fn previewable_ext(file_name: &str) -> bool {
     matches!(
-        file_name
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
+        crate::chat::attachment_file_extension(file_name).as_str(),
         "pdf"
             | "doc"
             | "docx"
@@ -4208,15 +4200,7 @@ fn render_doc_card(
             )
             .on_hover_text(file_name);
 
-            let ext = if file_name.contains('.') {
-                file_name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase()
-            } else {
-                String::new()
-            };
+            let ext = crate::chat::attachment_file_extension(file_name).to_ascii_uppercase();
             let meta = if ext.is_empty() {
                 kind_label.to_string()
             } else {
@@ -7459,5 +7443,84 @@ mod preview_tests {
             },
         );
         assert!(!repeated, "OS key-repeat Ctrl+V must not re-trigger paste");
+    }
+
+    #[test]
+    fn classify_and_preview_doc_handles_size_suffixed_outgoing_titles() {
+        let pdf_msg = ChatMessage {
+            id: "pdf-1".to_string(),
+            text: "[Tập tin] Flight Booking CTA Preference Test Report.pdf".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/flight.pdf".to_string()),
+            link_title: Some("Flight Booking CTA Preference Test Report.pdf (183.1 KB)".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(classify_attachment(&pdf_msg), Some(AttachmentKind::Pdf)));
+
+        let ppt_msg = ChatMessage {
+            id: "ppt-1".to_string(),
+            text: "[Tập tin] 4B-Trees2.ppt".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/trees.ppt".to_string()),
+            link_title: Some("4B-Trees2.ppt (1.4 MB)".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        };
+        let Some(ppt_kind) = classify_attachment(&ppt_msg) else {
+            panic!("classified ppt");
+        };
+        assert!(matches!(ppt_kind, AttachmentKind::PowerPoint));
+
+        assert!(previewable_ext("Flight Booking CTA Preference Test Report.pdf"));
+        assert!(previewable_ext("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"));
+        assert!(previewable_ext("4B-Trees2.ppt"));
+        assert!(previewable_ext("4B-Trees2.ppt (1.4 MB)"));
+        assert!(!previewable_ext("pdf"));
+
+        let resolved_ppt = crate::chat::resolve_attachment_file_name(
+            ppt_msg.link_title.as_deref(),
+            &ppt_msg.text,
+            ppt_msg.link_url.as_deref().unwrap_or_default(),
+        );
+        assert_eq!(resolved_ppt, "4B-Trees2.ppt");
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_doc_card(
+                    ui,
+                    &ppt_msg,
+                    ppt_kind,
+                    &resolved_ppt,
+                    Color32::WHITE,
+                    &palette,
+                    None,
+                    false,
+                    None,
+                );
+            });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Bài thuyết trình · PPT"),
+            "expected PowerPoint subtitle, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Xem trước"),
+            "expected Xem trước button, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("4 MB)")),
+            "must not leak truncated size as extension, got {texts:?}"
+        );
     }
 }

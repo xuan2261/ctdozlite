@@ -234,9 +234,11 @@ fn remove_staging(path: &Path) {
 /// Portable installation staged without replacing or launching the running executable.
 /// Dropping an uncommitted transaction preserves the original executable.
 pub struct DeferredPortableInstall {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     prepared: PreparedInstall,
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 impl DeferredPortableInstall {
     /// Replace the executable and launch only after the caller has joined its worker.
     ///
@@ -262,6 +264,7 @@ impl DeferredPortableInstall {
 ///
 /// # Errors
 /// Returns filesystem errors while preparing private sibling files.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn stage_portable_release(
     bytes: &[u8],
     destination: &Path,
@@ -269,6 +272,121 @@ pub fn stage_portable_release(
     Ok(DeferredPortableInstall {
         prepared: prepare_install(bytes, destination, true)?,
     })
+}
+
+enum PendingPortableRelaunch {
+    #[cfg(target_os = "windows")]
+    Windows {
+        exe_path: PathBuf,
+        new_path: PathBuf,
+        old_path: PathBuf,
+        args: Vec<String>,
+    },
+    #[cfg(not(target_os = "windows"))]
+    Unix {
+        deferred: DeferredPortableInstall,
+        args: Vec<String>,
+    },
+}
+
+static PENDING_PORTABLE_RELAUNCH: std::sync::Mutex<Option<PendingPortableRelaunch>> =
+    std::sync::Mutex::new(None);
+
+/// Return `true` when a portable update has been staged to relaunch after exit.
+pub fn has_pending_portable_relaunch() -> bool {
+    PENDING_PORTABLE_RELAUNCH
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+/// Stage a verified portable update so `main` swaps and launches it after dropping `instance_guard`.
+///
+/// # Errors
+/// Returns staging write or lock errors.
+pub fn stage_pending_portable_relaunch(
+    bytes: &[u8],
+    exe_path: PathBuf,
+    args: Vec<String>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let new_path = exe_path.with_extension("exe.new");
+        let old_path = exe_path.with_extension("exe.old");
+        fs::write(&new_path, bytes)
+            .map_err(|e| format!("Ghi gói cập nhật mới thất bại: {e}"))?;
+        let mut slot = PENDING_PORTABLE_RELAUNCH
+            .lock()
+            .map_err(|_| "Khóa hàng đợi cập nhật bị hỏng".to_string())?;
+        *slot = Some(PendingPortableRelaunch::Windows {
+            exe_path,
+            new_path,
+            old_path,
+            args,
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let deferred = stage_portable_release(bytes, &exe_path)?;
+        let mut slot = PENDING_PORTABLE_RELAUNCH
+            .lock()
+            .map_err(|_| "Khóa hàng đợi cập nhật bị hỏng".to_string())?;
+        *slot = Some(PendingPortableRelaunch::Unix { deferred, args });
+        Ok(())
+    }
+}
+
+/// Complete any staged portable swap and spawn the updated executable cleanly.
+///
+/// # Errors
+/// Returns filesystem swap, launch, or rollback errors.
+pub fn execute_pending_portable_relaunch() -> Result<bool, String> {
+    let pending = PENDING_PORTABLE_RELAUNCH
+        .lock()
+        .map_err(|_| "Khóa hàng đợi cập nhật bị hỏng".to_string())?
+        .take();
+    let Some(pending) = pending else {
+        return Ok(false);
+    };
+    match pending {
+        #[cfg(target_os = "windows")]
+        PendingPortableRelaunch::Windows {
+            exe_path,
+            new_path,
+            old_path,
+            args,
+        } => {
+            let _ = fs::remove_file(&old_path);
+            if let Err(e) = fs::rename(&exe_path, &old_path) {
+                let _ = fs::remove_file(&new_path);
+                return Err(format!("Đổi tên bản cũ thất bại: {e}"));
+            }
+            if let Err(e) = fs::rename(&new_path, &exe_path) {
+                let _ = fs::rename(&old_path, &exe_path);
+                let _ = fs::remove_file(&new_path);
+                return Err(format!("Đưa bản cập nhật mới vào vị trí thất bại: {e}"));
+            }
+            if let Err(e) = std::process::Command::new(&exe_path).args(&args).spawn() {
+                let _ = fs::rename(&exe_path, &new_path);
+                let _ = fs::rename(&old_path, &exe_path);
+                let _ = fs::remove_file(&new_path);
+                return Err(format!("Khởi chạy bản cập nhật mới thất bại: {e}"));
+            }
+            Ok(true)
+        }
+        #[cfg(not(target_os = "windows"))]
+        PendingPortableRelaunch::Unix { deferred, args } => {
+            deferred.launch_and_finish(|installed_path| {
+                std::process::Command::new(installed_path)
+                    .args(&args)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(true)
+        }
+    }
 }
 
 struct PreparedInstall {
@@ -280,6 +398,7 @@ struct PreparedInstall {
 }
 
 impl PreparedInstall {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn finish(mut self, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
         fs::rename(&self.stage, &self.destination)
             .map_err(|error| format!("Thay thế gói cập nhật thất bại: {error}"))?;
@@ -731,69 +850,5 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
     } else {
         format!("{release_title} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật ngay!")
     };
-
-    #[cfg(target_os = "macos")]
-    {
-        let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{esc_body}\" with title \"{esc_title}\" sound name \"Glass\""
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send")
-            .args([
-                "-a",
-                "ctdozlite",
-                "-i",
-                "software-update-available",
-                &title,
-                &body,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let esc_title = title.replace('\'', "''");
-        let esc_body = body.replace('\'', "''");
-        let ps_script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.BalloonTipTitle = '{esc_title}'; \
-             $n.BalloonTipText = '{esc_body}'; \
-             $n.Visible = $true; \
-             $n.ShowBalloonTip(6000); \
-             Start-Sleep -Seconds 6; \
-             $n.Dispose();"
-        );
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps_script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+    crate::os_notify::notify_update(&title, &body);
 }

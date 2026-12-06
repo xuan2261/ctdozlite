@@ -8924,11 +8924,7 @@ impl ZaloGuiApp {
             self.doc_viewer = None;
             return;
         }
-        let ext = file_name
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let ext = crate::chat::attachment_file_extension(&file_name);
         let is_sheet = crate::doc_preview::is_spreadsheet_ext(&ext);
         let search_id = egui::Id::new("doc_viewer_search").with(&msg_id);
         let sheet_id = egui::Id::new("doc_viewer_sheet").with(&msg_id);
@@ -11076,7 +11072,8 @@ impl ZaloGuiApp {
                 viewer.is_downloading = false;
                 if viewer.play_on_download {
                     viewer.play_on_download = false;
-                    let _ = open_external_url(temp_file.to_str().unwrap_or(&viewer.url));
+                    let _ = crate::gui::messages::open_local_cached_file(&temp_file)
+                        .or_else(|_| open_external_url(&viewer.url));
                     self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
                 }
             }
@@ -11296,7 +11293,8 @@ impl ZaloGuiApp {
         // Handle Play request (from click, space, enter, dock)
         if trigger_play {
             if let Some(ref cp) = viewer.cached_path {
-                let _ = open_external_url(cp.to_str().unwrap_or(&viewer.url));
+                let _ = crate::gui::messages::open_local_cached_file(cp)
+                    .or_else(|_| open_external_url(&viewer.url));
                 self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
             } else {
                 let hash = crate::crypto::md5_hex(&viewer.url);
@@ -11311,7 +11309,8 @@ impl ZaloGuiApp {
                     viewer.cached_path = Some(temp_path.clone());
                     viewer.is_downloaded = true;
                     viewer.is_downloading = false;
-                    let _ = open_external_url(temp_path.to_str().unwrap_or(&viewer.url));
+                    let _ = crate::gui::messages::open_local_cached_file(&temp_path)
+                        .or_else(|_| open_external_url(&viewer.url));
                     self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
                 } else {
                     viewer.play_on_download = true;
@@ -11495,8 +11494,11 @@ impl ZaloGuiApp {
         if self.dismissed_link_preview_for == url {
             return None;
         }
-        let elapsed = self.last_composer_edit_at.elapsed();
         let debounce = Duration::from_millis(200);
+        let elapsed = self
+            .last_composer_edit_at
+            .map(|ts| Duration::from_secs_f64((ctx.input(|i| i.time) - ts).max(0.0)))
+            .unwrap_or(debounce);
         if elapsed < debounce {
             ctx.request_repaint_after(debounce - elapsed + Duration::from_millis(15));
             return self.link_metadata_cache.get(&url).cloned();

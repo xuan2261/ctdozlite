@@ -82,3 +82,34 @@ fn arrow_keys_are_claimed_separately() {
     let (_, up, _) = run_composer(Key::ArrowUp, true, true);
     assert!(up.up && !up.down);
 }
+
+#[test]
+fn shift_arrow_is_left_for_text_selection() {
+    let ctx = egui::Context::default();
+    let mut raw = RawInput::default();
+    raw.events.push(Event::Key {
+        key: Key::ArrowUp,
+        physical_key: Some(Key::ArrowUp),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    });
+    let mut claimed = MentionNavKeys::default();
+    let mut still_there = false;
+    let _ = ctx.run(raw, |ctx| {
+        claimed = ctx.input_mut(consume_mention_nav_keys);
+        still_there = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::ArrowUp,
+                        ..
+                    }
+                )
+            })
+        });
+    });
+    assert!(!claimed.up, "Shift+Up must not move the popup selection");
+    assert!(still_there, "Shift+Up must reach the editor");
+}

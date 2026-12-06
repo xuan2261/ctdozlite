@@ -220,8 +220,17 @@ pub(crate) fn replace_active_mention_in_text(
     Some((new_text, new_cursor_char))
 }
 
-/// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, at).
-pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
+/// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, msg_hits, at).
+pub(crate) type ThreadListCache = Option<(
+    String,
+    String,
+    usize,
+    u64,
+    usize,
+    Vec<usize>,
+    crate::gui::MsgHits,
+    std::time::Instant,
+)>;
 
 impl ZaloGuiApp {
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
@@ -1363,9 +1372,9 @@ impl ZaloGuiApp {
                     cache_key_fingerprint,
                     self.selected_thread_index,
                 );
-                let cached_indices: Option<Vec<usize>> = if query.chars().count() < 2 {
+                let cached_pair: Option<(Vec<usize>, crate::gui::MsgHits)> =
                     match &self.thread_list_cache {
-                        Some((q, f, len, fp, sel, idx, at))
+                        Some((q, f, len, fp, sel, idx, hits, at))
                             if q == &cache_key.0
                                 && f == &cache_key.1
                                 && *len == cache_key.2
@@ -1373,17 +1382,13 @@ impl ZaloGuiApp {
                                 && *sel == cache_key.4
                                 && at.elapsed() < std::time::Duration::from_millis(500) =>
                         {
-                            Some(idx.clone())
+                            Some((idx.clone(), hits.clone()))
                         }
                         _ => None,
-                    }
-                } else {
-                    None
-                };
+                    };
                 let (filtered_indices, msg_hits): (Vec<usize>, crate::gui::MsgHits) =
-                    if let Some(idx) = cached_indices {
-                        // msg_hits depend only on query; recompute cheaply only when querying
-                        (idx, Vec::new())
+                    if let Some((idx, hits)) = cached_pair {
+                        (idx, hits)
                     } else {
                 let search_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut filtered_indices: Vec<usize> = self
@@ -1531,6 +1536,7 @@ impl ZaloGuiApp {
                     cache_key.3,
                     cache_key.4,
                     filtered_indices.clone(),
+                    msg_hits.clone(),
                     std::time::Instant::now(),
                 ));
                 (filtered_indices, msg_hits)
@@ -3994,20 +4000,25 @@ impl ZaloGuiApp {
                                                 .strong(),
                                         );
                                         // Privacy toggle: LLM đọc ảnh/file (mặc định TẮT).
-                                        // Ghi DB trước, chỉ lật UI khi thành công —
-                                        // fail mà vẫn hiện BẬT là mở toang quyền đọc.
+                                        // Đọc từ cache UI; chỉ mở DB khi cache miss hoặc người dùng bấm đổi.
                                         let dbp = crate::store::db_path_for_account(&self.user_uin);
-                                        let stored = crate::store::MessageStore::open(&dbp)
-                                            .map(|st| crate::thread_script::privacy_allowed(&st, &ws_id))
-                                            .unwrap_or(false);
+                                        let stored = if let Some(&cached) =
+                                            self.script_privacy_cache.get(&ws_id)
+                                        {
+                                            cached
+                                        } else {
+                                            let val = crate::store::MessageStore::open_no_migrate(&dbp)
+                                                .map(|st| crate::thread_script::privacy_allowed(&st, &ws_id))
+                                                .unwrap_or(false);
+                                            self.script_privacy_cache.insert(ws_id.clone(), val);
+                                            val
+                                        };
                                         let mut cur = stored;
                                         let tog = ui.checkbox(
                                             &mut cur,
                                             RichText::new("LLM đọc ảnh/file").size(10.5),
                                         );
                                         if tog.changed() {
-                                            // Revert UI ngay nếu không persist được —
-                                            // checkbox đã lật `cur` nhưng DB vẫn là `stored`.
                                             let mut ok = false;
                                             if let Ok(mut st) = crate::store::MessageStore::open(&dbp) {
                                                 let val = if cur { "true" } else { "false" };
@@ -4019,6 +4030,7 @@ impl ZaloGuiApp {
                                                             "info",
                                                             &format!("GUI set llm_read_attachments={cur}"),
                                                         );
+                                                        self.script_privacy_cache.insert(ws_id.clone(), cur);
                                                         ok = true;
                                                     }
                                                     Err(e) => {
@@ -4029,7 +4041,7 @@ impl ZaloGuiApp {
                                                 self.show_toast("Lỗi mở DB — quyền giữ nguyên");
                                             }
                                             if !ok {
-                                                // Ép frame sau đọc lại từ DB (stored), không giữ giá trị lật lỗi.
+                                                self.script_privacy_cache.insert(ws_id.clone(), stored);
                                                 self.show_toast("Không đổi được quyền — giữ nguyên");
                                             }
                                         }
@@ -7805,7 +7817,8 @@ impl ZaloGuiApp {
                                     });
 
                                     if is_cached {
-                                        let _ = open_external_url(temp_path.to_str().unwrap_or(&url));
+                                        let _ = crate::gui::messages::open_local_cached_file(&temp_path)
+                                            .or_else(|_| open_external_url(&url));
                                         self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
                                     } else if !url.is_empty()
                                         && (url.starts_with("http://") || url.starts_with("https://"))
@@ -10441,7 +10454,10 @@ fn render_quote_target(ui: &egui::Ui, rect: egui::Rect, scroll_pending: bool, co
 /// player. Runs on a plain thread (called from the `PlayVoice` dispatch): never blocks
 /// the UI, never panics on network/OS errors — worst case the file is cached for "Lưu về máy".
 fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir: &str) {
-    let clean = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
+    if !crate::chat::is_safe_voice_download_url(url) {
+        return;
+    }
+    const MAX_VOICE_BYTES: usize = 16 * 1024 * 1024;
     let bytes = std::thread::scope(|s| {
         s.spawn(|| {
             tokio::runtime::Builder::new_current_thread()
@@ -10451,14 +10467,28 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
                 .and_then(|rt| {
                     rt.block_on(async {
                         let client = reqwest::Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
                             .timeout(std::time::Duration::from_secs(25))
                             .build()
                             .ok()?;
-                        let resp = client.get(url).send().await.ok()?;
+                        let mut resp = client.get(url).send().await.ok()?;
                         if !resp.status().is_success() {
                             return None;
                         }
-                        resp.bytes().await.ok().map(|b| b.to_vec())
+                        if resp
+                            .content_length()
+                            .is_some_and(|n| n > MAX_VOICE_BYTES as u64)
+                        {
+                            return None;
+                        }
+                        let mut buf = Vec::new();
+                        while let Some(chunk) = resp.chunk().await.ok()? {
+                            if buf.len().saturating_add(chunk.len()) > MAX_VOICE_BYTES {
+                                return None;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Some(buf)
                     })
                 })
         })
@@ -10467,7 +10497,7 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
         .flatten()
     });
     let Some(bytes) = bytes else { return };
-    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > MAX_VOICE_BYTES {
         return;
     }
     let _ = download_dir;
@@ -10476,54 +10506,12 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
         &uin,
         crate::storage_manager::MediaCategory::Voices,
     );
-    let safe_name = if clean.is_empty() {
-        format!("voice_{msg_id}.m4a")
-    } else {
-        format!("voice_{msg_id}_{clean}")
-    };
+    let safe_name = crate::chat::sanitize_voice_cache_filename(msg_id, file_name, url);
     path.push(safe_name);
     if std::fs::write(&path, &bytes).is_err() {
         return;
     }
-    #[cfg(target_os = "windows")]
-    {
-        // Không dùng `cmd /C start`: cmd diễn giải `&` trong tên file thành
-        // toán tử shell (`a&calc&b.mp3` → chạy `calc`). ShellExecuteW mở file
-        // trực tiếp, coi path là target chứ không parse shell syntax.
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut std::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let path_s = path.display().to_string();
-        let mut file: Vec<u16> = path_s.encode_utf16().collect();
-        file.push(0);
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5, // SW_SHOW
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&path).spawn();
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-    }
+    let _ = crate::gui::messages::open_local_cached_file(&path);
 }
 
 

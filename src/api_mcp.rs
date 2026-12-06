@@ -915,6 +915,15 @@ pub async fn handle_rest_request(
     }
 }
 
+/// Compare two byte slices in constant time without early exit on mismatch.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(std::hint::black_box(*x ^ *y));
+    }
+    diff == 0
+}
+
 /// Spawn the local HTTP REST & MCP server on `127.0.0.1:<port>`.
 pub async fn run_local_http_server(
     session: Arc<Mutex<Session>>,
@@ -952,7 +961,12 @@ pub async fn run_local_http_server(
             let authorized = head.lines().any(|line| {
                 line.split_once(':').is_some_and(|(name, value)| {
                     name.eq_ignore_ascii_case("authorization")
-                        && value.trim().strip_prefix("Bearer ") == Some(tok.as_str())
+                        && value
+                            .trim()
+                            .strip_prefix("Bearer ")
+                            .is_some_and(|presented| {
+                                constant_time_eq(presented.as_bytes(), tok.as_bytes())
+                            })
                 })
             });
             if !authorized {

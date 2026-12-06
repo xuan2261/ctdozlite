@@ -3,6 +3,9 @@ on:
   push:
     branches: [fix/unified-backup-integrity-20261204]
   workflow_dispatch:
+concurrency:
+  group: windows-unified-backup-integrity-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
@@ -26,8 +29,6 @@ jobs:
         run: cargo test --locked --manifest-path crates/native-video-ingress/Cargo.toml
       - name: Native camera regressions
         run: cargo test --locked --manifest-path crates/native-video-capture/Cargo.toml
-      - name: Backup integrity and history regressions
-        run: cargo test --locked --test history_pagination_regressions --test jsonl_import_regressions
       - name: Windows Rust tests
         run: cargo test --locked
       - name: Build portable candidate

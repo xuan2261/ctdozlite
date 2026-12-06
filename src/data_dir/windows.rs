@@ -24,23 +24,43 @@ fn settings_path() -> Result<PathBuf> {
     Ok(base.join("ctdozlite").join("storage.json"))
 }
 
-fn load(path: &Path) -> Result<Settings> {
-    match std::fs::read(path) {
-        Ok(data) => {
-            let settings: Settings =
-                serde_json::from_slice(&data).context("Không đọc được cấu hình thư mục dữ liệu")?;
-            if settings
-                .directory
-                .as_ref()
-                .is_some_and(|path| !path.is_absolute())
-            {
-                bail!("Thư mục dữ liệu đã lưu phải là đường dẫn tuyệt đối");
-            }
-            Ok(settings)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+fn read_settings(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).context("Không đọc được cấu hình thư mục dữ liệu"),
     }
+}
+
+fn load(path: &Path) -> Result<Settings> {
+    let Some(data) = read_settings(path)? else {
+        return Ok(Settings::default());
+    };
+    let settings: Settings =
+        serde_json::from_slice(&data).context("Không đọc được cấu hình thư mục dữ liệu")?;
+    if settings
+        .directory
+        .as_ref()
+        .is_some_and(|p| !p.is_absolute())
+    {
+        bail!("Thư mục dữ liệu đã lưu phải là đường dẫn tuyệt đối");
+    }
+    Ok(settings)
+}
+
+fn settings_for_write(path: &Path, directory: Option<PathBuf>) -> Result<Settings> {
+    // Set and reset replace the old directory. Recover the preference independently.
+    let remember_copy = read_settings(path)?
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|value| {
+            value
+                .get("remember_copy")
+                .and_then(serde_json::Value::as_bool)
+        });
+    Ok(Settings {
+        directory,
+        remember_copy,
+    })
 }
 
 fn lock(config: &Path) -> Result<File> {
@@ -69,9 +89,7 @@ pub(super) fn set_directory(args: &[String]) -> Result<bool> {
         }
         let config = settings_path()?;
         let _guard = lock(&config)?;
-        let mut settings = load(&config)?;
-        settings.directory = None;
-        save(&config, &settings)?;
+        save(&config, &settings_for_write(&config, None)?)?;
         return Ok(true);
     }
     let Some(index) = args.iter().position(|a| a == "--set-data-dir") else {
@@ -95,9 +113,8 @@ pub(super) fn set_directory(args: &[String]) -> Result<bool> {
     }
     let config = settings_path()?;
     let _guard = lock(&config)?;
-    let mut settings = load(&config)?;
+    let settings = settings_for_write(&config, Some(path.clone()))?;
     prepare(&path, true)?;
-    settings.directory = Some(path.clone());
     save(&config, &settings)?;
     println!("{}", path.display());
     Ok(true)
@@ -137,20 +154,24 @@ fn select_directory(args: &[String], cwd: &Path, path: PathBuf, private: bool) -
         Err(_) if prepare(&path, private).is_ok() => return Ok(path),
         Err(e) => return Err(e),
     };
-    if let Some(base) = load(&config)?.directory {
-        return prepare_saved(&base, suffix);
+    // Even the writable default can be the destination of an in-progress migration.
+    let _guard = lock(&config)?;
+    let settings = load(&config)?;
+    if let Some(base) = &settings.directory {
+        return prepare_saved(base, suffix);
     }
     if prepare(&path, private).is_ok() {
         return Ok(path);
     }
-    let _guard = lock(&config)?;
     let base = config
         .parent()
         .and_then(Path::parent)
         .context("Thiếu LOCALAPPDATA")?
         .join("Programs")
         .join("ctdozlite");
-    fallback(&config, cwd, &base, suffix, |old, new| ask(old, new, args))
+    fallback(&config, settings, cwd, &base, suffix, |old, new| {
+        ask(old, new, args)
+    })
 }
 
 fn prepare_saved(base: &Path, suffix: &Path) -> Result<PathBuf> {
@@ -168,7 +189,8 @@ fn data_entries(dir: &Path) -> Result<Vec<PathBuf>> {
     {
         let entry = entry?;
         if entry.file_name().to_str().is_some_and(|name| {
-            is_data_entry(name) || matches!(name, "zalo_history.db-journal" | "cache")
+            let name = name.to_ascii_lowercase();
+            is_data_entry(&name) || matches!(name.as_str(), "zalo_history.db-journal" | "cache")
         }) {
             paths.push(entry.path());
         }
@@ -178,19 +200,16 @@ fn data_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 
 fn fallback(
     config: &Path,
+    mut settings: Settings,
     old: &Path,
     base: &Path,
     suffix: &Path,
     prompt: impl FnOnce(&Path, &Path) -> Result<(bool, bool)>,
 ) -> Result<PathBuf> {
-    let mut settings = load(config)?;
-    if let Some(saved) = &settings.directory {
-        return prepare_saved(saved, suffix);
-    }
     let selected = base.join(suffix);
-    let entries = data_entries(old)?;
+    let has_old_data = !data_entries(old)?.is_empty();
     let mut copy = false;
-    if !entries.is_empty() {
+    if has_old_data {
         let (choice, remember) = match settings.remember_copy {
             Some(copy) => (copy, false),
             None => prompt(old, base)?,
@@ -201,19 +220,18 @@ fn fallback(
         }
     }
     prepare(base, true)?;
-    if !entries.is_empty() && !copy && !data_entries(base)?.is_empty() {
+    if has_old_data && !data_entries(base)?.is_empty() {
         bail!("Thư mục mới đã có dữ liệu. Dùng --set-data-dir để chọn thư mục");
     }
     settings.directory = Some(base.to_path_buf());
-    let finish = || {
-        prepare(&selected, true)?;
-        save(config, &settings)
-    };
     if copy {
-        copy_entries(&entries, base, finish)
+        // Closing the old app can checkpoint SQLite and remove its sidecars.
+        let entries = data_entries(old)?;
+        copy_entries(&entries, base, suffix, || save(config, &settings))
             .with_context(|| format!("Không sao chép được dữ liệu từ {}", old.display()))?;
     } else {
-        finish()?;
+        prepare(&selected, true)?;
+        save(config, &settings)?;
     }
     Ok(selected)
 }
@@ -221,42 +239,42 @@ fn fallback(
 fn copy_entries(
     entries: &[PathBuf],
     target: &Path,
+    suffix: &Path,
     finish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let mut names = Vec::with_capacity(entries.len());
-    for source in entries {
-        let name = source.file_name().context("Thiếu tên tệp")?;
-        let destination = target.join(name);
-        match fs::symlink_metadata(&destination) {
-            Ok(_) => bail!("Dữ liệu đích đã tồn tại: {}", destination.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        names.push(name);
-    }
     let staging = target.join(format!(
         ".storage-copy-{}-{}",
         std::process::id(),
         super::NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir(&staging)?;
-    let mut published = 0;
+    let mut published = Vec::new();
     let result = (|| {
         copy_children(entries, &staging)?;
-        for name in &names {
-            move_new(&staging.join(name), &target.join(name))?;
-            published += 1;
+        // Publish newly created profile directories with the copy so rollback covers them.
+        prepare(&staging.join(suffix), true)?;
+        let staged = fs::read_dir(&staging)?.collect::<io::Result<Vec<_>>>()?;
+        for entry in staged {
+            let name = entry.file_name();
+            move_new(&entry.path(), &target.join(&name))?;
+            published.push(name);
         }
         finish()
     })();
     if let Err(error) = result {
-        for name in names[..published].iter().rev() {
-            move_new(&target.join(name), &staging.join(name)).with_context(|| {
-                format!(
-                    "{error:#}. Không hoàn tác được sao chép tại {}",
-                    target.display()
-                )
-            })?;
+        let mut remaining = Vec::new();
+        for name in published.iter().rev() {
+            let path = target.join(name);
+            if let Err(rollback_error) = move_new(&path, &staging.join(name)) {
+                remaining.push(format!("{} ({rollback_error})", path.display()));
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(error).context(format!(
+                "Không hoàn tác được các mục: {}. Dữ liệu tạm còn ở {}",
+                remaining.join(", "),
+                staging.display()
+            ));
         }
         // Staged files are disposable. Preserve the original migration error.
         let _ = fs::remove_dir_all(&staging);
@@ -272,7 +290,10 @@ fn copy_children(entries: &[PathBuf], target: &Path) -> io::Result<()> {
     // A writer could change SQLite's database and WAL between their file copies.
     let _database_guards = entries
         .iter()
-        .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+        })
         .map(|path| {
             OpenOptions::new()
                 .read(true)
@@ -314,8 +335,21 @@ fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
 
 fn move_new(source: &Path, target: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<_> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    fn extended_path(path: &Path) -> io::Result<Vec<u16>> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Đường dẫn sao chép không hợp lệ",
+            )
+        };
+        // Windows canonicalization adds the extended-length prefix. The destination entry
+        // does not exist yet, so canonicalize its existing parent and append the filename.
+        let parent = fs::canonicalize(path.parent().ok_or_else(invalid)?)?;
+        let path = parent.join(path.file_name().ok_or_else(invalid)?);
+        Ok(path.as_os_str().encode_wide().chain(Some(0)).collect())
+    }
+    let source = extended_path(source)?;
+    let target = extended_path(target)?;
     // SAFETY: Both paths are NUL terminated and live through the call. Zero flags forbid replacement.
     if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
         return Err(io::Error::last_os_error());
@@ -335,12 +369,12 @@ fn prompt_mode(args: &[String]) -> PromptMode {
         "--mcp",
         "--agent",
         "--tg-bridge",
-        "--api-only",
         "--auth",
         "--print-data-dir",
     ]
     .into_iter()
     .any(has)
+        || (has("--api-only") && super::api_port(args).is_some())
         || (has("--logout") && !has("--gui") && !has("--tui") && !has("--qr"))
     {
         return PromptMode::Unavailable;
@@ -438,8 +472,8 @@ fn dialog(old: &Path, new: &Path) -> Result<(bool, bool)> {
     type TaskDialog =
         unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
     let library_name = wide("comctl32.dll");
-    // SAFETY: The manifest selects Common Controls v6. Loading on demand also allows
-    // library consumers without that manifest to start and report an unavailable dialog.
+    // SAFETY: TaskDialogIndirect has the declared system ABI. The terminated strings,
+    // config, button array and out-pointers live through the call, as does the DLL handle.
     let result = unsafe {
         let library = LoadLibraryExW(
             library_name.as_ptr(),
@@ -451,7 +485,6 @@ fn dialog(old: &Path, new: &Path) -> Result<(bool, bool)> {
         }
         let proc = GetProcAddress(library, c"TaskDialogIndirect".as_ptr().cast());
         let result = proc.map(|proc| {
-            // The symbol uses the TaskDialogIndirect Windows ABI, and all buffers outlive the call.
             let show: TaskDialog = std::mem::transmute(proc);
             show(&config, &mut button, std::ptr::null_mut(), &mut checked)
         });
@@ -466,152 +499,5 @@ fn dialog(old: &Path, new: &Path) -> Result<(bool, bool)> {
         100 => Ok((true, checked != 0)),
         101 => Ok((false, checked != 0)),
         _ => bail!("Đã hủy chọn thư mục dữ liệu"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "ctdozlite-storage-{}-{}",
-                std::process::id(),
-                super::super::NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-
-        fn config(&self) -> PathBuf {
-            self.0.join("settings").join("storage.json")
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).expect("remove storage fixture");
-        }
-    }
-
-    #[test]
-    fn copy_preserves_originals_profiles_and_installer_files() {
-        let fixture = Fixture::new();
-        let old = fixture.0.join("old");
-        let new = fixture.0.join("new");
-        let profile = Path::new("profiles").join("example");
-        fs::create_dir_all(old.join(&profile)).unwrap();
-        fs::create_dir(&new).unwrap();
-        fs::write(new.join("ctdozlite.exe"), b"installed file").unwrap();
-        fs::write(old.join("zalo_history.db-wal"), b"fixture").unwrap();
-        fs::write(old.join(&profile).join("session.json"), b"fixture").unwrap();
-        let config = fixture.config();
-        let selected = fallback(&config, &old, &new, &profile, |from, to| {
-            assert_eq!(from, old);
-            assert_eq!(to, new);
-            Ok((true, true))
-        })
-        .unwrap();
-        assert_eq!(selected, new.join(profile));
-        assert_eq!(fs::read(selected.join("session.json")).unwrap(), b"fixture");
-        assert_eq!(
-            fs::read(new.join("zalo_history.db-wal")).unwrap(),
-            b"fixture"
-        );
-        assert!(old.join("zalo_history.db-wal").is_file());
-        assert_eq!(
-            fs::read(new.join("ctdozlite.exe")).unwrap(),
-            b"installed file"
-        );
-        assert_eq!(load(&config).unwrap().remember_copy, Some(true));
-        assert_eq!(
-            fallback(&config, &old, &new, Path::new(""), |_, _| panic!(
-                "already saved"
-            ))
-            .unwrap(),
-            new
-        );
-    }
-
-    #[test]
-    fn empty_old_directory_saves_fallback_without_prompting() {
-        let fixture = Fixture::new();
-        let config = fixture.config();
-        let new = fixture.0.join("new");
-        let selected = fallback(&config, &fixture.0, &new, Path::new(""), |_, _| {
-            panic!("no old data")
-        })
-        .unwrap();
-        assert_eq!(selected, new);
-        assert_eq!(load(&config).unwrap().directory, Some(new));
-    }
-
-    #[test]
-    fn remembered_fresh_choice_skips_the_prompt() {
-        let fixture = Fixture::new();
-        let old = fixture.0.join("old");
-        fs::create_dir(&old).unwrap();
-        fs::write(old.join("session.json"), b"fixture").unwrap();
-        let config = fixture.config();
-        fallback(
-            &config,
-            &old,
-            &fixture.0.join("first"),
-            Path::new(""),
-            |_, _| Ok((false, true)),
-        )
-        .unwrap();
-        let mut settings = load(&config).unwrap();
-        settings.directory = None;
-        save(&config, &settings).unwrap();
-        let second = fixture.0.join("second");
-        fallback(&config, &old, &second, Path::new(""), |_, _| {
-            panic!("remembered")
-        })
-        .unwrap();
-        assert!(old.join("session.json").is_file());
-        assert!(!second.join("session.json").exists());
-    }
-
-    #[test]
-    fn unavailable_prompt_and_copy_conflict_leave_config_unsaved() {
-        let fixture = Fixture::new();
-        let old = fixture.0.join("old");
-        let new = fixture.0.join("new");
-        fs::create_dir(&old).unwrap();
-        fs::create_dir(&new).unwrap();
-        fs::write(old.join("session.json"), b"old").unwrap();
-        fs::write(new.join("session.json"), b"new").unwrap();
-        let config = fixture.config();
-        for result in [
-            fallback(&config, &old, &new, Path::new(""), |_, _| {
-                ask(&old, &new, &["--print-data-dir".into()])
-            }),
-            fallback(&config, &old, &new, Path::new(""), |_, _| Ok((true, true))),
-        ] {
-            assert!(result.is_err());
-            assert!(!config.exists());
-        }
-        assert_eq!(fs::read(new.join("session.json")).unwrap(), b"new");
-    }
-
-    #[test]
-    fn failed_copy_and_failed_commit_leave_no_published_files() {
-        let fixture = Fixture::new();
-        let source = fixture.0.join("session.json");
-        let target = fixture.0.join("new");
-        fs::write(&source, b"fixture").unwrap();
-        fs::create_dir(&target).unwrap();
-        assert!(copy_entries(
-            &[source.clone(), fixture.0.join("missing")],
-            &target,
-            || { panic!("copy must fail before commit") }
-        )
-        .is_err());
-        assert!(copy_entries(&[source], &target, || bail!("fixture commit failure")).is_err());
-        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
     }
 }

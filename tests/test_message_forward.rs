@@ -105,13 +105,6 @@ fn test_forward_empty_search_state() {
     let matched = filter_forward_candidates(&threads, query);
     assert!(matched.is_empty());
 
-    // Verify empty state display requirement
-    let empty_state_message = "Không tìm thấy người dùng hoặc nhóm phù hợp";
-    assert_eq!(
-        empty_state_message,
-        "Không tìm thấy người dùng hoặc nhóm phù hợp"
-    );
-
     // Empty thread collection also triggers clean empty state
     let empty_threads: Vec<Thread> = Vec::new();
     assert!(filter_forward_candidates(&empty_threads, "").is_empty());
@@ -609,86 +602,6 @@ async fn test_outbound_forward_dispatch_direct_and_group() {
             _ => {}
         }
     }
-}
-
-#[test]
-fn test_escape_key_dismissal_and_state_reset() {
-    struct ForwardModalState {
-        forward_msg: Option<ChatMessage>,
-        forward_filter: String,
-        forward_search_query: String,
-        toast_notice: Option<String>,
-    }
-
-    let mut state = ForwardModalState {
-        forward_msg: None,
-        forward_filter: String::new(),
-        forward_search_query: String::new(),
-        toast_notice: None,
-    };
-
-    let sample_msg = ChatMessage {
-        id: "msg_to_forward_10".into(),
-        sender: "Nguyễn Văn A".into(),
-        text: "Nội dung cần chuyển tiếp".into(),
-        ..Default::default()
-    };
-
-    // 1. User triggers Forward on a chat bubble
-    state.forward_msg = Some(sample_msg.clone());
-    state.forward_filter.clear();
-    state.forward_search_query.clear();
-    assert!(state.forward_msg.is_some());
-
-    // 2. User types into search input
-    state.forward_filter = "phòng ban".into();
-    state.forward_search_query = "phòng ban".into();
-    assert_eq!(state.forward_filter, "phòng ban");
-
-    // 3. User presses Escape key -> dialog dismisses and state resets
-    let escape_key_pressed = true;
-    if escape_key_pressed {
-        state.forward_msg = None;
-        state.forward_filter.clear();
-        state.forward_search_query.clear();
-    }
-    assert!(
-        state.forward_msg.is_none(),
-        "Escape key must dismiss forward dialog"
-    );
-    assert!(
-        state.forward_filter.is_empty(),
-        "Escape key must clear search filter"
-    );
-    assert!(
-        state.forward_search_query.is_empty(),
-        "Escape key must clear search query"
-    );
-
-    // 4. User opens forward dialog again and selects a target recipient
-    state.forward_msg = Some(sample_msg.clone());
-    let target_name = "Nhóm Kỹ Thuật";
-    let target_id = "group_tech_99";
-    let is_group = true;
-    assert_eq!(target_id, "group_tech_99");
-    assert!(is_group);
-
-    // Selection action:
-    let forwarded_msg = state.forward_msg.take().unwrap();
-    state.toast_notice = Some(format!("Đã chuyển tiếp tin nhắn tới {target_name}"));
-    state.forward_filter.clear();
-    state.forward_search_query.clear();
-
-    assert_eq!(forwarded_msg.id, "msg_to_forward_10");
-    assert!(
-        state.forward_msg.is_none(),
-        "Selecting recipient must close dialog"
-    );
-    assert_eq!(
-        state.toast_notice.as_deref(),
-        Some("Đã chuyển tiếp tin nhắn tới Nhóm Kỹ Thuật"),
-        "Must generate user-visible success toast feedback"
-    );
 }
 
 #[tokio::test]

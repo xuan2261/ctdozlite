@@ -209,14 +209,14 @@ fn all_urls(v: &Value) -> Vec<String> {
         arr.iter()
             .filter_map(|x| x.as_str())
             .map(|s| s.trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| s.starts_with("https://"))
             .collect()
     } else if let Some(s) = v.as_str() {
         let trimmed = s.trim_end_matches('/').to_string();
-        if trimmed.is_empty() {
-            Vec::new()
-        } else {
+        if trimmed.starts_with("https://") {
             vec![trimmed]
+        } else {
+            Vec::new()
         }
     } else {
         Vec::new()
@@ -607,13 +607,48 @@ pub fn redact_proxy_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// True only for HTTPS URLs hosted on official `zalo.me` or `zaloapp.com` domains.
+pub fn is_trusted_zalo_api_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host == "zalo.me"
+        || host.ends_with(".zalo.me")
+        || host == "zaloapp.com"
+        || host.ends_with(".zaloapp.com")
+}
+
 fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
     default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Quá số lần chuyển hướng tối đa");
+        }
+        let next = attempt.url();
+        if next.scheme() != "https" {
+            return attempt.stop();
+        }
+        let from_trusted_api = attempt
+            .previous()
+            .iter()
+            .any(|prev| is_trusted_zalo_api_url(prev.as_str()));
+        if from_trusted_api && !is_trusted_zalo_api_url(next.as_str()) {
+            return attempt.stop();
+        }
+        attempt.follow()
+    });
     let mut builder = Client::builder()
         .cookie_provider(Arc::clone(jar))
         .default_headers(default_headers)
+        .redirect(redirect_policy)
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(35))
         .user_agent(
@@ -959,14 +994,16 @@ impl Session {
         ];
         for (base_url, domain) in domain_seeds {
             if let Ok(url) = reqwest::Url::parse(base_url) {
-                self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain={domain}; Path=/"),
-                    &url,
-                );
-                self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/"),
-                    &url,
-                );
+                if url.scheme() == "https" {
+                    self.jar.add_cookie_str(
+                        &format!("zpw_sek={v}; Domain={domain}; Path=/; Secure; HttpOnly"),
+                        &url,
+                    );
+                    self.jar.add_cookie_str(
+                        &format!("zpw_sek={v}; Domain=.{domain}; Path=/; Secure; HttpOnly"),
+                        &url,
+                    );
+                }
             }
         }
         let hosts = [
@@ -1007,14 +1044,18 @@ impl Session {
         ];
         for host in hosts {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
-                self.jar.add_cookie_str(&cookie, &url);
+                if url.scheme() == "https" {
+                    let cookie = format!("zpw_sek={v}; Path=/; Secure; HttpOnly");
+                    self.jar.add_cookie_str(&cookie, &url);
+                }
             }
         }
         for (_, host) in crate::endpoints::SERVICE_MAP_V3 {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
-                self.jar.add_cookie_str(&cookie, &url);
+                if url.scheme() == "https" {
+                    let cookie = format!("zpw_sek={v}; Path=/; Secure; HttpOnly");
+                    self.jar.add_cookie_str(&cookie, &url);
+                }
             }
         }
     }
@@ -1370,7 +1411,7 @@ impl Session {
                 .iter()
                 .filter_map(|x| x.as_str())
                 .map(|s| s.trim_end_matches('/').to_string())
-                .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
+                .filter(|s| s.starts_with("wss://"))
                 .collect();
             if !list.is_empty() {
                 self.domains.ws = list;
@@ -1512,15 +1553,21 @@ impl Session {
                 "Content-Type",
                 format!("multipart/form-data; boundary={boundary}"),
             );
-        if let Some(sek) = self.effective_zpw_sek() {
-            self.seed_zpw_sek_cookies(&sek);
-            rb = rb
-                .header("Cookie", format!("zpw_sek={sek}; _zlang=vi"))
-                .header("zpw_sek", &sek)
-                .header("Origin", "https://chat.zalo.me")
-                .header("Referer", "https://chat.zalo.me/");
+        if is_trusted_zalo_api_url(url) {
+            if let Some(sek) = self.effective_zpw_sek() {
+                self.seed_zpw_sek_cookies(&sek);
+                rb = rb
+                    .header("Cookie", format!("zpw_sek={sek}; _zlang=vi"))
+                    .header("zpw_sek", &sek)
+                    .header("Origin", "https://chat.zalo.me")
+                    .header("Referer", "https://chat.zalo.me/");
+            }
         }
-        let resp = rb.body(body).send().await?;
+        let resp = rb
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| anyhow::Error::from(e.without_url()))?;
         let latency_ms = start.elapsed().as_millis();
         let status = resp.status();
         let text = resp.text().await?;
@@ -1538,7 +1585,7 @@ impl Session {
             },
         );
         if !status.is_success() {
-            anyhow::bail!("HTTP {status} from {url}: {}", truncate(&text, 300));
+            anyhow::bail!("HTTP {status} from {}: {}", redact_url(url), truncate(&text, 300));
         }
         if text.trim().is_empty() {
             return Ok(serde_json::json!({ "error_code": 0, "data": null }));
@@ -1583,25 +1630,14 @@ impl Session {
         }
         let method = m.as_str().to_string();
         let mut rb = self.http.request(m, url);
-        if let Some(sek) = self.effective_zpw_sek() {
-            self.seed_zpw_sek_cookies(&sek);
-            let is_zalo_host = reqwest::Url::parse(url)
-                .map(|u| {
-                    u.host_str()
-                        .map(|h| {
-                            h == "zalo.me"
-                                || h.ends_with(".zalo.me")
-                                || h == "zaloapp.com"
-                                || h.ends_with(".zaloapp.com")
-                        })
-                        .unwrap_or(false)
-                })
-                .unwrap_or_else(|_| url.contains("zalo.me") || url.contains("zaloapp.com"));
-            if is_zalo_host {
-                rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
-                rb = rb.header("zpw_sek", &sek);
-                rb = rb.header("Origin", "https://chat.zalo.me");
-                rb = rb.header("Referer", "https://chat.zalo.me/");
+        if is_trusted_zalo_api_url(url) {
+            if let Some(sek) = self.effective_zpw_sek() {
+                self.seed_zpw_sek_cookies(&sek);
+                rb = rb
+                    .header("Cookie", format!("zpw_sek={sek}; _zlang=vi"))
+                    .header("zpw_sek", &sek)
+                    .header("Origin", "https://chat.zalo.me")
+                    .header("Referer", "https://chat.zalo.me/");
             }
         }
         if let Some(b) = &body {
@@ -1615,6 +1651,7 @@ impl Session {
         let resp = match resp_result {
             Ok(r) => r,
             Err(e) => {
+                let err_clean = e.without_url();
                 crate::logger::log_request(
                     &method,
                     url,
@@ -1622,9 +1659,9 @@ impl Session {
                     latency_ms,
                     body.as_deref().unwrap_or(""),
                     None,
-                    Some(&e.to_string()),
+                    Some(&err_clean.to_string()),
                 );
-                return Err(e.into());
+                return Err(err_clean.into());
             }
         };
 
@@ -1655,7 +1692,7 @@ impl Session {
         );
 
         if is_err {
-            bail!("HTTP {status} from {url}: {}", truncate(&text, 300));
+            bail!("HTTP {status} from {}: {}", redact_url(url), truncate(&text, 300));
         }
         if text.trim().is_empty() {
             // Long-polling endpoints (`p4-msg-chat.zaloapp.com`) return HTTP 200 with an empty body `""`
@@ -1682,7 +1719,7 @@ impl Session {
                 Some(&text),
                 Some(&format!("server error {code}: {msg}")),
             );
-            return Err(SessionError::new(code, msg).at(url).into());
+            return Err(SessionError::new(code, msg).at(&redact_url(url)).into());
         }
         Ok(v)
     }

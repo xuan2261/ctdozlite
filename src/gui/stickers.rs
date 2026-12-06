@@ -1241,7 +1241,7 @@ impl ZaloGuiApp {
                                 .desired_width(search_w);
                             let resp = ui.add(te);
                             if resp.changed() {
-                                self.last_sticker_search_edit_at = std::time::Instant::now();
+                                self.last_sticker_search_edit_at = Some(ui.input(|i| i.time));
                             }
                             let enter = (resp.lost_focus() || resp.has_focus())
                                 && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1285,8 +1285,15 @@ impl ZaloGuiApp {
                             && !q_trimmed.is_empty()
                             && q_trimmed != self.last_sticker_search_dispatched
                         {
-                            let elapsed = self.last_sticker_search_edit_at.elapsed();
                             let debounce = Duration::from_millis(200);
+                            let elapsed = self
+                                .last_sticker_search_edit_at
+                                .map(|ts| {
+                                    Duration::from_secs_f64(
+                                        (ui.input(|i| i.time) - ts).max(0.0),
+                                    )
+                                })
+                                .unwrap_or(debounce);
                             if elapsed >= debounce {
                                 trigger_kw = Some(q_trimmed.to_string());
                             } else {
@@ -1489,7 +1496,7 @@ impl ZaloGuiApp {
         }
         if self.input_message != self.last_composer_text {
             self.last_composer_text = self.input_message.clone();
-            self.last_composer_edit_at = std::time::Instant::now();
+            self.last_composer_edit_at = Some(ctx.input(|i| i.time));
             self.composer_sticker_selected = None;
         }
 
@@ -1560,8 +1567,11 @@ impl ZaloGuiApp {
         // while already-cached keywords and pure emojis/emoticons render at 0ms.
         let already_cached = self.composer_sticker_cache.contains_key(&kw);
         if has_alpha && !already_cached {
-            let elapsed = self.last_composer_edit_at.elapsed();
             let debounce = Duration::from_millis(145);
+            let elapsed = self
+                .last_composer_edit_at
+                .map(|ts| Duration::from_secs_f64((ctx.input(|i| i.time) - ts).max(0.0)))
+                .unwrap_or(debounce);
             if elapsed < debounce {
                 ctx.request_repaint_after(debounce - elapsed + Duration::from_millis(8));
                 return Vec::new();

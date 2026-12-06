@@ -18,6 +18,19 @@ pub fn set_persistent_directory(args: &[String]) -> Result<bool> {
     windows::set_directory(args)
 }
 
+/// Resolve the local API listener port from the command line or environment.
+pub fn api_port(args: &[String]) -> Option<u16> {
+    args.iter()
+        .position(|a| a == "--api-port")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u16>().ok())
+        .or_else(|| {
+            std::env::var("CTDOZLITE_API_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+        })
+}
+
 /// Where the default (non `--data-dir`) storage lives on each platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform<'a> {

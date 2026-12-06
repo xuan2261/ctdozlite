@@ -592,6 +592,7 @@ where
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
+    let admission_wipe = crate::account_manager::history_wipe_epoch();
     let uin = s
         .login
         .as_ref()
@@ -1192,18 +1193,33 @@ where
     let mut snapshot = threads.clone();
     let db_path_clone = db_path.clone();
     let uin_for_cache = uin_str.clone();
-    let (db_added, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
-        let mut st = MessageStore::open(&db_path_clone)?;
-        let n = store::persist_received_messages(&mut st, &snapshot)?;
-        let _ = st.hydrate_threads(&mut snapshot, 100);
-        chat::save_threads_cache_for(&uin_for_cache, &snapshot);
-        Ok((n, snapshot))
-    })
-    .await??;
-    *threads = hydrated_threads;
-    chat::resolve_thread_names(s, threads).await;
-    chat::deduplicate_threads(threads, None);
-    chat::save_threads_cache_for(&uin_str, threads);
+    let (db_added, hydrated_threads, persisted) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>, bool)> {
+            let _wipe_lock = crate::account_manager::lock_history_wipe();
+            if crate::account_manager::history_wipe_epoch() != admission_wipe
+                || (!uin_for_cache.is_empty()
+                    && uin_for_cache != crate::account_manager::active_uin())
+            {
+                return Ok((0, Vec::new(), false));
+            }
+            let mut st = MessageStore::open(&db_path_clone)?;
+            let n = store::persist_received_messages(&mut st, &snapshot)?;
+            let _ = st.hydrate_threads(&mut snapshot, 100);
+            chat::save_threads_cache_for(&uin_for_cache, &snapshot);
+            Ok((n, snapshot, true))
+        })
+        .await??;
+    if persisted {
+        *threads = hydrated_threads;
+        chat::resolve_thread_names(s, threads).await;
+        chat::deduplicate_threads(threads, None);
+        let _wipe_lock = crate::account_manager::lock_history_wipe();
+        if crate::account_manager::history_wipe_epoch() == admission_wipe
+            && (uin_str.is_empty() || uin_str == crate::account_manager::active_uin())
+        {
+            chat::save_threads_cache_for(&uin_str, threads);
+        }
+    }
 
     let phone_added = scoped_mobile_count(send_phone_prompt, sync_v2_imported_count());
     let cloud_added = db_added;

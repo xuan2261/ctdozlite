@@ -44,3 +44,10 @@ fn friend_accept_notice_ignores_ordinary_chat() {
     assert!(!is_friend_accept_notice("ok mình kết bạn nhé"));
     assert!(!is_friend_accept_notice("Đã gửi lời mời kết bạn"));
 }
+
+#[test]
+fn failed_check_without_status_waits_for_the_interval() {
+    let fresh = Some(NON_FRIEND_RECHECK_INTERVAL - Duration::from_secs(1));
+    assert!(!needs_refresh(None, fresh));
+    assert!(needs_refresh(None, Some(NON_FRIEND_RECHECK_INTERVAL)));
+}
